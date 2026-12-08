@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">KoePath 日语口语</string>
+    <string name="title_activity_main">KoePath 日语口语</string>
+    <string name="package_name">com.koepath.jp</string>
+    <string name="custom_url_scheme">com.koepath.jp</string>
+</resources>

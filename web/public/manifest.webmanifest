@@ -1,0 +1,22 @@
+{
+  "name": "KoePath 声道 · 日语口语蜕变",
+  "short_name": "KoePath",
+  "description": "日语口语 10 个月（42周）蜕变学习 App · COBOL 开发与云迁移赴日专版",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#F7F5F0",
+  "theme_color": "#0F2942",
+  "lang": "zh-CN",
+  "categories": ["education", "productivity"],
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "今日学习任务", "url": "/?tab=dashboard", "description": "打开今日 60 分钟口语任务" },
+    { "name": "教材与跟读工作台", "url": "/?tab=studio", "description": "继续精听与 Shadowing 跟读" },
+    { "name": "COBOL 术语盲测", "url": "/?tab=cobol", "description": "纯听盲测 30 个赴日 IT 术语" }
+  ]
+}

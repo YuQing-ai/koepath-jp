@@ -1,0 +1,22 @@
+{
+  "appId": "com.koepath.jp",
+  "appName": "KoePath 日语口语",
+  "webDir": "../web/dist",
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#0F2942"
+  },
+  "plugins": {
+    "LocalNotifications": {
+      "iconColor": "#0F766E"
+    },
+    "StatusBar": {
+      "backgroundColor": "#0F2942",
+      "style": "DARK"
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "koepath-jp",
+  "version": "1.0.0",
+  "description": "KoePath 声道 — 日语口语10个月蜕变本地学习客户端与手机App（COBOL开发与云迁移赴日专版）",
+  "scripts": {
+    "server": "node --no-warnings=ExperimentalWarning server/index.js",
+    "dev:web": "npm --prefix web run dev",
+    "build:web": "npm --prefix web run build",
+    "build:desktop": "dotnet build desktop/KoePathDesktop.csproj -c Release -o desktop/bin-out",
+    "start": "npm run server",
+    "covers": "powershell -ExecutionPolicy Bypass -File scripts/generate-covers.ps1",
+    "icons": "python scripts/generate-icons.py",
+    "mobile:sync": "npm run build:web && npm --prefix mobile-android run sync"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "qrcode": "^1.5.4"
+  }
+}

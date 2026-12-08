@@ -1,0 +1,40 @@
+# Dependencies
+node_modules/
+web/node_modules/
+mobile-android/node_modules/
+
+# Build outputs
+web/dist/
+desktop/bin/
+desktop/obj/
+desktop/bin-out/
+
+# Local runtime data, personal DB (may store API key), recordings & scanned textbook covers
+data/koepath.db*
+data/recordings/
+data/webview2/
+data/covers/
+
+# Capacitor Android generated / local build caches
+mobile-android/android/.gradle/
+mobile-android/android/build/
+mobile-android/android/app/build/
+mobile-android/android/app/src/main/assets/public/
+mobile-android/android/app/src/main/assets/capacitor.config.json
+mobile-android/android/capacitor-cordova-android-plugins/
+mobile-android/android/local.properties
+*.iml
+.idea/
+
+# Environment & secrets
+.env
+.env.*
+*.keystore
+*.jks
+
+# OS & logs
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+npm-debug.log*
