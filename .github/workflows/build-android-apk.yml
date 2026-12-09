@@ -23,26 +23,33 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Prepare preinstalled Android SDK (API 35)
+        shell: bash
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          fi
 
       - name: Build web frontend
         working-directory: web
         run: |
-          npm ci || npm install
+          npm ci --no-audit --no-fund || (rm -f package-lock.json && npm install --registry=https://registry.npmjs.org --no-audit --no-fund)
           npm run build
 
       - name: Sync Capacitor Android project
         working-directory: mobile-android
         run: |
-          npm ci || npm install
+          npm ci --no-audit --no-fund || (rm -f package-lock.json && npm install --registry=https://registry.npmjs.org --no-audit --no-fund)
           npx cap sync android
 
       - name: Assemble Debug APK
         working-directory: mobile-android/android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --no-daemon
 
       - name: Upload KoePath APK artifact
         uses: actions/upload-artifact@v4
