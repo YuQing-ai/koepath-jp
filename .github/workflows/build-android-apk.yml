@@ -35,6 +35,9 @@ jobs:
 
       - name: Build web frontend
         working-directory: web
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
         run: |
           npm ci --no-audit --no-fund || (rm -f package-lock.json && npm install --registry=https://registry.npmjs.org --no-audit --no-fund)
           npm run build

@@ -40,6 +40,9 @@ export interface BookItem {
   practicingCount?: number;
   flaggedCount?: number;
   totalPlays?: number;
+  localPdfSaved?: boolean;
+  localTrackCount?: number;
+  localAudioBytes?: number;
 }
 
 export interface TrackProgress {

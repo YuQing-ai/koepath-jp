@@ -4,7 +4,7 @@ import { getServerBase, setServerBase } from '../lib/api';
 import { useApp } from '../store/AppContext';
 
 export const ServerConfigModal: React.FC = () => {
-  const { serverModalOpen, setServerModalOpen, refreshSettings, toast } = useApp();
+  const { serverModalOpen, setServerModalOpen, reprobeServer, toast } = useApp();
   const [url, setUrl] = useState(getServerBase() || 'http://192.168.20.33:3210');
   const [testing, setTesting] = useState(false);
   const [status, setStatus] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -22,7 +22,7 @@ export const ServerConfigModal: React.FC = () => {
       if (!r.ok || !data?.ok) throw new Error('健康检查未通过');
       setServerBase(clean);
       setStatus({ ok: true, msg: `连接成功！已发现 ${data.bookCount} 册教材 / ${data.totalTracks} 个 MP3` });
-      await refreshSettings();
+      await reprobeServer();
       toast('已连接到 KoePath 本地学习服务端', 'success');
       window.setTimeout(() => setServerModalOpen(false), 700);
     } catch (e) {
@@ -71,7 +71,7 @@ export const ServerConfigModal: React.FC = () => {
             onClick={() => {
               setServerBase('');
               setUrl('');
-              refreshSettings();
+              reprobeServer();
               setServerModalOpen(false);
             }}
             className="px-3 py-2 rounded-xl text-[12.5px] kp-btn-ghost cursor-pointer"

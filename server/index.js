@@ -151,6 +151,14 @@ function startServer(options = {}) {
     res.json({ ...info, selectedUrl, qrSvg });
   });
 
+  // Generic QR SVG helper (e.g. one-scan Supabase config pairing PC -> Phone)
+  app.get('/api/qr', async (req, res) => {
+    const text = String(req.query.text || '');
+    if (!text || text.length > 2000) return res.status(400).json({ error: 'Invalid text' });
+    const svg = await generateQrSvg(text);
+    res.json({ svg });
+  });
+
   // Settings
   app.get('/api/settings', (req, res) => {
     const s = store.getSettings();
@@ -449,7 +457,9 @@ function startServer(options = {}) {
   });
 
   app.delete('/api/bookmarks/:id', (req, res) => {
-    store.db.prepare('DELETE FROM pdf_bookmarks WHERE id = ?').run(Number(req.params.id));
+    const id = Number(req.params.id);
+    store.db.prepare('DELETE FROM pdf_bookmarks WHERE id = ?').run(id);
+    store.recordTombstone('bookmarks', id);
     res.json({ ok: true });
   });
 
@@ -721,8 +731,10 @@ function startServer(options = {}) {
   });
 
   app.delete('/api/vocab/custom/:id', (req, res) => {
-    store.db.prepare('DELETE FROM custom_vocab WHERE id = ?').run(String(req.params.id));
-    store.db.prepare('DELETE FROM vocab_state WHERE vocab_id = ?').run(String(req.params.id));
+    const id = String(req.params.id);
+    store.db.prepare('DELETE FROM custom_vocab WHERE id = ?').run(id);
+    store.db.prepare('DELETE FROM vocab_state WHERE vocab_id = ?').run(id);
+    store.recordTombstone('custom_vocab', id);
     res.json({ ok: true });
   });
 
@@ -828,7 +840,7 @@ function startServer(options = {}) {
     const b = req.body || {};
     store.db.prepare(`
       UPDATE stuck_phrases
-      SET jp = ?, kana = ?, zh = ?, better_jp = ?, category = ?, source = ?, mastered = ?, note = ?
+      SET jp = ?, kana = ?, zh = ?, better_jp = ?, category = ?, source = ?, mastered = ?, note = ?, updated_at = ?
       WHERE id = ?
     `).run(
       b.jp !== undefined ? String(b.jp) : ex.jp,
@@ -839,6 +851,7 @@ function startServer(options = {}) {
       b.source !== undefined ? String(b.source) : ex.source,
       typeof b.mastered === 'boolean' ? (b.mastered ? 1 : 0) : ex.mastered,
       b.note !== undefined ? String(b.note) : ex.note,
+      store.now(),
       id
     );
     const updated = store.db.prepare('SELECT * FROM stuck_phrases WHERE id = ?').get(id);
@@ -846,7 +859,9 @@ function startServer(options = {}) {
   });
 
   app.delete('/api/phrases/:id', (req, res) => {
-    store.db.prepare('DELETE FROM stuck_phrases WHERE id = ?').run(Number(req.params.id));
+    const id = Number(req.params.id);
+    store.db.prepare('DELETE FROM stuck_phrases WHERE id = ?').run(id);
+    store.recordTombstone('phrases', id);
     res.json({ ok: true });
   });
 
@@ -916,8 +931,30 @@ function startServer(options = {}) {
     streamFileWithRange(req, res, fullPath, row.mime_type || 'audio/webm', row.filename);
   });
 
+  app.post('/api/recordings/sync-import', (req, res) => {
+    const b = req.body || {};
+    const id = String(b.id || '').trim();
+    const dataBase64 = String(b.dataBase64 || '');
+    if (!id || !dataBase64) return res.status(400).json({ error: 'id and dataBase64 required' });
+    const cleanB64 = dataBase64.includes(',') ? dataBase64.split(',')[1] : dataBase64;
+    const buf = Buffer.from(cleanB64, 'base64');
+    const safeName = path.basename(String(b.filename || `${id}.webm`));
+    fs.writeFileSync(path.join(store.recordingsDir, safeName), buf);
+    store.db.prepare(`
+      INSERT INTO recordings (id, kind, title, book_id, track_id, month_key, date, filename, mime_type, duration_sec, size_bytes, score_total, note, created_at, cloud_path)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET cloud_path = COALESCE(excluded.cloud_path, recordings.cloud_path)
+    `).run(
+      id, b.kind || 'monologue', b.title || safeName, b.book_id ?? null, b.track_id ?? null, b.month_key ?? null,
+      b.date || getTodayStr(), safeName, b.mime_type || 'audio/webm', Number(b.duration_sec || 0),
+      buf.length, b.score_total ?? null, b.note || '', b.created_at || store.now(), b.cloud_path ?? null
+    );
+    res.json({ ok: true, id });
+  });
+
   app.delete('/api/recordings/:id', (req, res) => {
-    const row = store.db.prepare('SELECT * FROM recordings WHERE id = ?').get(String(req.params.id));
+    const id = String(req.params.id);
+    const row = store.db.prepare('SELECT * FROM recordings WHERE id = ?').get(id);
     if (row) {
       const fullPath = path.join(store.recordingsDir, path.basename(row.filename));
       if (fs.existsSync(fullPath)) {
@@ -925,6 +962,7 @@ function startServer(options = {}) {
       }
       store.db.prepare('DELETE FROM recordings WHERE id = ?').run(row.id);
     }
+    store.recordTombstone('recordings', id);
     res.json({ ok: true });
   });
 

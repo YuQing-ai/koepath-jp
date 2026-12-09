@@ -13,13 +13,18 @@ import {
   FileText,
   Headphones,
   Sliders,
+  HardDriveDownload,
+  ExternalLink,
+  Wifi,
 } from 'lucide-react';
-import { apiFetch, pdfUrlForBook } from '../lib/api';
+import staticData from '../data/staticData.json';
+import { apiFetch, resolveBestPdfUrl } from '../lib/api';
 import { cacheAudioTracks, isCacheAvailable, listCachedAudioMeta } from '../lib/offlineCache';
 import { formatTime, tierBadgeStyle } from '../lib/format';
 import { useApp } from '../store/AppContext';
 import { PdfViewer } from '../components/PdfViewer';
 import { AudioStudioPanel } from '../components/AudioStudioPanel';
+import { BookImportModal } from '../components/BookImportModal';
 import type { BookItem, PdfBookmark, ShadowingStep, TrackItem, TrackProgress } from '../types';
 
 export const StudioPage: React.FC = () => {
@@ -36,6 +41,8 @@ export const StudioPage: React.FC = () => {
     setLoopB,
     loopA,
     setAbActive,
+    runtimeMode,
+    setServerModalOpen,
     toast,
   } = useApp();
 
@@ -45,6 +52,10 @@ export const StudioPage: React.FC = () => {
   const [bookmarks, setBookmarks] = useState<PdfBookmark[]>([]);
   const [shadowingSteps, setShadowingSteps] = useState<ShadowingStep[]>([]);
   const [loading, setLoading] = useState(true);
+  const [resolvedPdfUrl, setResolvedPdfUrl] = useState<string | null>(null);
+  const [pdfIsLocal, setPdfIsLocal] = useState(false);
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   const [page, setPage] = useState(1);
   const [extraPdfMode, setExtraPdfMode] = useState(false);
@@ -136,7 +147,23 @@ export const StudioPage: React.FC = () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [studioTarget]);
+  }, [studioTarget, runtimeMode, reloadNonce]);
+
+  // Resolve PDF source (local IndexedDB blob URL first, else PC server HTTP 206 URL)
+  useEffect(() => {
+    if (!book) {
+      setResolvedPdfUrl(null);
+      setPdfIsLocal(false);
+      return;
+    }
+    let cancelled = false;
+    resolveBestPdfUrl(book.id, extraPdfMode).then((res) => {
+      if (cancelled) return;
+      setResolvedPdfUrl(res.url);
+      setPdfIsLocal(res.isLocal);
+    });
+    return () => { cancelled = true; };
+  }, [book, extraPdfMode, runtimeMode, reloadNonce]);
 
   // Debounced page persistence
   const handlePageChange = useCallback(
@@ -295,6 +322,14 @@ export const StudioPage: React.FC = () => {
 
         <div className="flex items-center gap-1.5 shrink-0">
           <button
+            onClick={() => setShowImportModal(true)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11.5px] font-semibold kp-btn-ghost cursor-pointer"
+            title="导入本机 PDF/MP3 或从电脑拉取整册离线保存"
+          >
+            <HardDriveDownload className="w-3.5 h-3.5" style={{ color: 'var(--teal)' }} />
+            <span className="hidden sm:inline">{pdfIsLocal ? '本机离线中' : '导入/离线存'}</span>
+          </button>
+          <button
             onClick={() => setShowShortcuts((v) => !v)}
             className="hidden lg:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11.5px] kp-btn-ghost cursor-pointer"
             title="键盘快捷键说明"
@@ -356,21 +391,58 @@ export const StudioPage: React.FC = () => {
 
       {/* Main Split Workspace */}
       <div className="flex-1 min-h-0 flex gap-3 overflow-hidden">
-        {/* LEFT: PDF Reader */}
+        {/* LEFT: PDF Reader (or friendly Standalone Import prompt) */}
         <div className={`min-w-0 min-h-0 flex-1 flex flex-col ${hasAudio && mobilePane !== 'pdf' ? 'hidden lg:flex' : 'flex'}`}>
-          <PdfViewer
-            book={book}
-            pdfUrl={pdfUrlForBook(book.id, extraPdfMode)}
-            page={page}
-            onPageChange={handlePageChange}
-            blindfold={blindfold}
-            onToggleBlindfold={() => setBlindfold((v) => !v)}
-            bookmarks={bookmarks}
-            onAddBookmark={handleAddBookmark}
-            onDeleteBookmark={handleDeleteBookmark}
-            extraPdfMode={extraPdfMode}
-            onToggleExtraPdf={book.extraPdfExists ? () => { setExtraPdfMode((v) => !v); setPage(1); } : undefined}
-          />
+          {resolvedPdfUrl ? (
+            <PdfViewer
+              book={book}
+              pdfUrl={resolvedPdfUrl}
+              page={page}
+              onPageChange={handlePageChange}
+              blindfold={blindfold}
+              onToggleBlindfold={() => setBlindfold((v) => !v)}
+              bookmarks={bookmarks}
+              onAddBookmark={handleAddBookmark}
+              onDeleteBookmark={handleDeleteBookmark}
+              extraPdfMode={extraPdfMode}
+              onToggleExtraPdf={book.extraPdfExists ? () => { setExtraPdfMode((v) => !v); setPage(1); } : undefined}
+            />
+          ) : (
+            <div className="flex-1 rounded-xl border flex flex-col items-center justify-center p-6 text-center space-y-4" style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}>
+              <div className="w-14 h-14 rounded-2xl flex items-center justify-center" style={{ background: 'var(--teal-soft)', color: 'var(--teal)' }}>
+                <HardDriveDownload className="w-7 h-7" />
+              </div>
+              <div className="space-y-1 max-w-md">
+                <div className="font-extrabold text-[16px] font-jp">《{book.title}》尚未存入本机离线库</div>
+                <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                  当前为独立运行模式（无需电脑开机）。把本书的 PDF 和 MP3 导入一次到本机，今后坐地铁断网或用 4G/5G 流量都能秒翻书 + 播放跟读！
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  onClick={() => setShowImportModal(true)}
+                  className="px-4 py-2.5 rounded-xl text-[13px] font-bold kp-btn-primary flex items-center gap-1.5 cursor-pointer"
+                >
+                  <HardDriveDownload className="w-4 h-4" /> 导入本书 PDF / MP3
+                </button>
+                <a
+                  href={book.id === 'plan-pdf' ? staticData.GDRIVE_PLAN_PDF_URL : staticData.GDRIVE_FOLDER_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-3.5 py-2.5 rounded-xl text-[12.5px] font-semibold kp-btn-ghost inline-flex items-center gap-1.5"
+                >
+                  <span>打开 Google Drive 下载</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+                <button
+                  onClick={() => setServerModalOpen(true)}
+                  className="px-3.5 py-2.5 rounded-xl text-[12.5px] font-semibold kp-btn-ghost inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Wifi className="w-3.5 h-3.5" /> 连电脑 Wi-Fi 串流
+                </button>
+              </div>
+            </div>
+          )}
           {/* Compact mobile quick play strip when reading PDF */}
           {hasAudio && currentTrack && (
             <div
@@ -560,6 +632,11 @@ export const StudioPage: React.FC = () => {
           </div>
         )}
       </div>
+      <BookImportModal
+        book={showImportModal ? book : null}
+        onClose={() => setShowImportModal(false)}
+        onUpdated={() => setReloadNonce((n) => n + 1)}
+      />
     </div>
   );
 };

@@ -1,10 +1,30 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { apiFetch, audioUrlForTrack, getServerBase, isCapacitorNative } from '../lib/api';
+import type { User } from '@supabase/supabase-js';
+import {
+  apiFetch,
+  getRuntimeMode,
+  getServerBase,
+  isCapacitorNative,
+  onDataMutated,
+  probeServerMode,
+  resolveBestAudioUrl,
+  subscribeRuntimeMode,
+  type RuntimeMode,
+} from '../lib/api';
+import {
+  getLastSyncAt,
+  getSupabaseClient,
+  getSupabaseConfig,
+  ingestSupabaseConfigFromUrl,
+  runCloudSync,
+} from '../lib/cloudSync';
+import { syncNativeReminders } from '../lib/nativeNotifications';
 import { playChime } from '../lib/chime';
 import { getLocalTodayStr } from '../lib/format';
 import type { NavTab, SettingsData, StudioTarget, TrackItem, TrackProgress } from '../types';
 
 export type LoopMode = 'none' | 'single' | 'next';
+export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'error' | 'offline';
 
 interface FocusTimerState {
   running: boolean;
@@ -40,10 +60,22 @@ interface AppContextValue {
   theme: 'light' | 'dark';
   toggleTheme: () => void;
 
-  // Connection & Capacitor server modal
+  // Dual-mode runtime (PC server vs 100% standalone phone)
+  runtimeMode: RuntimeMode;
   serverConnected: boolean;
+  reprobeServer: () => Promise<RuntimeMode>;
   serverModalOpen: boolean;
   setServerModalOpen: (v: boolean) => void;
+
+  // Cloud account & two-way sync (Supabase — any email!)
+  cloudConfigured: boolean;
+  cloudUser: User | null;
+  syncStatus: SyncStatus;
+  lastSyncAt: string | null;
+  syncError: string | null;
+  syncNow: (silent?: boolean) => Promise<void>;
+  refreshCloudAuth: () => Promise<void>;
+  signOutCloud: () => Promise<void>;
 
   // Global toast
   toast: (text: string, kind?: 'info' | 'success' | 'warn') => void;
@@ -83,7 +115,7 @@ interface AppContextValue {
   playPrev: () => void;
   updateCurrentTrackProgress: (p: TrackProgress) => void;
 
-  // Focus timer (logs minutes to today's SQLite daily_logs!)
+  // Focus timer (logs minutes to today's daily_logs!)
   timer: FocusTimerState;
   startTimer: (minutes: number, label?: string) => void;
   toggleTimer: () => void;
@@ -122,10 +154,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const saved = localStorage.getItem('koepath_theme');
     return saved === 'dark' ? 'dark' : 'light';
   });
-  const [serverConnected, setServerConnected] = useState<boolean>(true);
-  const [serverModalOpen, setServerModalOpen] = useState<boolean>(() => isCapacitorNative() && !getServerBase());
+  const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(() => getRuntimeMode());
+  const [serverModalOpen, setServerModalOpen] = useState<boolean>(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [dashboardVersion, setDashboardVersion] = useState(0);
+
+  // Cloud account & sync state
+  const [cloudConfigured, setCloudConfigured] = useState<boolean>(() => Boolean(getSupabaseConfig().url && getSupabaseConfig().anonKey));
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
+  const [lastSyncAt, setLastSyncAt] = useState<string | null>(() => getLastSyncAt());
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const syncingRef = useRef(false);
+  const debounceSyncRef = useRef<number | null>(null);
+  const cloudUserRef = useRef<User | null>(null);
+  cloudUserRef.current = cloudUser;
 
   // Audio states
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -150,7 +193,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [waitingLoopDelay, setWaitingLoopDelay] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
 
-  // Refs for latest values inside audio event listeners
   const abRef = useRef({ loopA, loopB, abActive, loopDelaySec, loopMode, waiting: false });
   abRef.current = { loopA, loopB, abActive, loopDelaySec, loopMode, waiting: waitingLoopDelay };
   const queueRef = useRef({ queue, currentTrack, queueBookTitle });
@@ -175,10 +217,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setToasts((prev) => [...prev.slice(-3), { id, text, kind }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3200);
+    }, 3400);
   }, []);
 
   const bumpDashboard = useCallback(() => setDashboardVersion((v) => v + 1), []);
+
+  // Subscribe to runtimeMode switches (server <-> standalone)
+  useEffect(() => {
+    const unsub = subscribeRuntimeMode((m) => setRuntimeMode(m));
+    return unsub;
+  }, []);
+
+  // Ingest Supabase config if opened via PC pairing QR code (?sb_url=...&sb_key=...)
+  useEffect(() => {
+    if (ingestSupabaseConfigFromUrl()) {
+      setCloudConfigured(true);
+      toast('已自动导入云同步配置！现在用邮箱登录即可跨端同步', 'success');
+    }
+  }, [toast]);
 
   // Apply theme class
   useEffect(() => {
@@ -196,31 +252,193 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const refreshSettings = useCallback(async () => {
+    const m = await probeServerMode(false);
+    setRuntimeMode(m);
     try {
       const s = await apiFetch<SettingsData>('/api/settings');
       setSettings(s);
-      setServerConnected(true);
       if (s.defaultSpeed && Number.isFinite(s.defaultSpeed)) {
         setSpeedState(s.defaultSpeed);
       }
-    } catch {
-      setServerConnected(false);
-    }
+      // Keep native Android offline alarms synced automatically
+      if (isCapacitorNative()) {
+        syncNativeReminders({
+          enabled: s.reminderEnabled,
+          weekdayTime: s.reminderTime,
+          sundayTime: s.sundayReminderTime,
+          monthlyEnabled: s.monthlyReminderEnabled,
+        }).catch(() => {});
+      }
+    } catch {}
   }, []);
+
+  const reprobeServer = useCallback(async () => {
+    const m = await probeServerMode(true);
+    setRuntimeMode(m);
+    await refreshSettings();
+    bumpDashboard();
+    return m;
+  }, [refreshSettings, bumpDashboard]);
 
   useEffect(() => {
     refreshSettings();
   }, [refreshSettings]);
 
-  const saveSettings = useCallback(async (patch: Partial<SettingsData>) => {
-    const res = await apiFetch<{ settings: SettingsData }>('/api/settings', {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
+  const saveSettings = useCallback(
+    async (patch: Partial<SettingsData>) => {
+      const res = await apiFetch<{ settings: SettingsData }>('/api/settings', {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      setSettings(res.settings);
+      if (patch.theme) setTheme(patch.theme);
+      if (
+        isCapacitorNative() &&
+        (patch.reminderEnabled !== undefined ||
+          patch.reminderTime !== undefined ||
+          patch.sundayReminderTime !== undefined ||
+          patch.monthlyReminderEnabled !== undefined)
+      ) {
+        const nr = await syncNativeReminders({
+          enabled: res.settings.reminderEnabled,
+          weekdayTime: res.settings.reminderTime,
+          sundayTime: res.settings.sundayReminderTime,
+          monthlyEnabled: res.settings.monthlyReminderEnabled,
+        });
+        if (nr.supported && res.settings.reminderEnabled && !nr.granted) {
+          toast('请在手机系统设置中允许 KoePath 发送通知', 'warn');
+        }
+      }
+      bumpDashboard();
+    },
+    [bumpDashboard, toast]
+  );
+
+  // ---------- Cloud Auth & Auto-Sync (Supabase) ----------
+  const syncNow = useCallback(
+    async (silent = false) => {
+      if (syncingRef.current) return;
+      if (!navigator.onLine) {
+        setSyncStatus('offline');
+        if (!silent) toast('当前离线，进度已安全保存在本机，联网后将自动同步', 'info');
+        return;
+      }
+      const sb = getSupabaseClient();
+      if (!sb) return;
+      syncingRef.current = true;
+      setSyncStatus('syncing');
+      setSyncError(null);
+      try {
+        const mode = getRuntimeMode();
+        const res = await runCloudSync({
+          useServer: mode === 'server',
+          serverBase: getServerBase(),
+        });
+        setLastSyncAt(res.syncedAt);
+        setSyncStatus('synced');
+        await refreshSettings();
+        bumpDashboard();
+        if (!silent) {
+          const recMsg =
+            res.uploadedRecs || res.downloadedRecs
+              ? `（录音上传 ${res.uploadedRecs} / 下载 ${res.downloadedRecs}）`
+              : '';
+          toast(`云端双向同步完成 ✓${recMsg}`, 'success');
+        }
+      } catch (e) {
+        const msg = (e as Error).message || '同步失败';
+        setSyncStatus('error');
+        setSyncError(msg);
+        if (!silent) toast(`同步失败：${msg}`, 'warn');
+      } finally {
+        syncingRef.current = false;
+      }
+    },
+    [bumpDashboard, refreshSettings, toast]
+  );
+
+  const refreshCloudAuth = useCallback(async () => {
+    const cfg = getSupabaseConfig();
+    const configured = Boolean(cfg.url && cfg.anonKey);
+    setCloudConfigured(configured);
+    if (!configured) {
+      setCloudUser(null);
+      setSyncStatus('idle');
+      return;
+    }
+    const sb = getSupabaseClient();
+    if (!sb) return;
+    try {
+      const { data } = await sb.auth.getSession();
+      setCloudUser(data.session?.user || null);
+    } catch {
+      setCloudUser(null);
+    }
+  }, []);
+
+  const signOutCloud = useCallback(async () => {
+    const sb = getSupabaseClient();
+    if (sb) await sb.auth.signOut().catch(() => {});
+    setCloudUser(null);
+    setSyncStatus('idle');
+    setSyncError(null);
+    toast('已退出云端账号（本机学习记录仍保留）', 'info');
+  }, [toast]);
+
+  // Listen to Supabase auth state + initial silent sync on boot
+  useEffect(() => {
+    refreshCloudAuth().then(() => {
+      const sb = getSupabaseClient();
+      if (!sb) return;
+      sb.auth.getSession().then(({ data }) => {
+        if (data.session?.user && navigator.onLine) {
+          syncNow(true);
+        }
+      });
     });
-    setSettings(res.settings);
-    if (patch.theme) setTheme(patch.theme);
-    bumpDashboard();
-  }, [bumpDashboard]);
+    const sb = getSupabaseClient();
+    if (!sb) return;
+    const { data: sub } = sb.auth.onAuthStateChange((_event, session) => {
+      setCloudUser(session?.user || null);
+    });
+    return () => sub.subscription.unsubscribe();
+  }, [cloudConfigured, refreshCloudAuth, syncNow]);
+
+  // Debounced auto-push 3s after ANY local mutation when logged in
+  useEffect(() => {
+    onDataMutated(() => {
+      if (!cloudUserRef.current) return;
+      if (debounceSyncRef.current) window.clearTimeout(debounceSyncRef.current);
+      debounceSyncRef.current = window.setTimeout(() => {
+        if (navigator.onLine && cloudUserRef.current) {
+          syncNow(true);
+        } else {
+          setSyncStatus('offline');
+        }
+      }, 3000);
+    });
+    return () => {
+      onDataMutated(null);
+      if (debounceSyncRef.current) window.clearTimeout(debounceSyncRef.current);
+    };
+  }, [syncNow]);
+
+  // Periodic pull every 60s + on network reconnect / tab resume
+  useEffect(() => {
+    if (!cloudUser) return;
+    const onOnline = () => syncNow(true);
+    const onVis = () => { if (document.visibilityState === 'visible' && navigator.onLine) syncNow(true); };
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVis);
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && navigator.onLine) syncNow(true);
+    }, 60_000);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVis);
+      window.clearInterval(id);
+    };
+  }, [cloudUser, syncNow]);
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => {
@@ -235,7 +453,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setActiveTab('studio');
   }, []);
 
-  // Ensure Web Audio analyser is hooked safely (falls back silently if CORS prevents capture)
+  // Ensure Web Audio analyser is hooked safely
   const ensureAnalyser = useCallback(() => {
     const el = audioRef.current;
     if (!el || sourceConnectedRef.current) return;
@@ -252,9 +470,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       audioCtxRef.current = ctx;
       analyserRef.current = analyser;
       sourceConnectedRef.current = true;
-    } catch {
-      // Non-fatal: audio still plays directly via HTMLAudioElement
-    }
+    } catch {}
   }, []);
 
   const clearPendingLoopTimeout = useCallback(() => {
@@ -273,7 +489,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (newQueue) setQueue(newQueue);
       if (bookTitle !== undefined) setQueueBookTitle(bookTitle);
 
-      // Restore saved A-B loop if track had one
       if (track.progress?.loopA != null && track.progress?.loopB != null && track.progress.loopB > track.progress.loopA) {
         setLoopA(track.progress.loopA);
         setLoopB(track.progress.loopB);
@@ -284,44 +499,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setAbActive(false);
       }
 
-      const el = audioRef.current;
-      if (!el) return;
-      const url = audioUrlForTrack(track.id);
-      el.crossOrigin = 'anonymous';
-      if (el.src !== new URL(url, window.location.href).href) {
-        el.src = url;
-        el.load();
-      }
-      const nextSpeed = initialSpeed ?? speed;
-      if (initialSpeed !== undefined) setSpeedState(initialSpeed);
-      el.playbackRate = nextSpeed;
-      (el as HTMLAudioElement & { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).preservesPitch = true;
-      (el as HTMLAudioElement & { webkitPreservesPitch?: boolean }).webkitPreservesPitch = true;
-      el.volume = volume;
-
-      if (autoPlay) {
-        ensureAnalyser();
-        if (audioCtxRef.current?.state === 'suspended') {
-          audioCtxRef.current.resume().catch(() => {});
-        }
-        el.play().catch((err) => {
+      (async () => {
+        const el = audioRef.current;
+        if (!el) return;
+        const url = await resolveBestAudioUrl(track.id);
+        if (!url) {
           setIsPlaying(false);
-          if (err?.name !== 'AbortError') {
-            setAudioError('音频未能自动播放，请点击播放按钮。');
-          }
-        });
-        // Increment play count & remember last track
-        apiFetch('/api/track-progress', {
-          method: 'PATCH',
-          body: JSON.stringify({ trackId: track.id, incrementPlay: true }),
-        }).catch(() => {});
-        apiFetch(`/api/books/${encodeURIComponent(track.bookId)}/state`, {
-          method: 'PATCH',
-          body: JSON.stringify({ lastTrackId: track.id }),
-        }).catch(() => {});
-      }
+          setAudioError('该音轨尚未导入本机离线库，请点「导入/拉取教材」添加 MP3。');
+          return;
+        }
+        el.crossOrigin = url.startsWith('blob:') ? null : 'anonymous';
+        const resolvedHref = url.startsWith('blob:') ? url : new URL(url, window.location.href).href;
+        if (el.src !== resolvedHref) {
+          el.src = url;
+          el.load();
+        }
+        const nextSpeed = initialSpeed ?? speed;
+        if (initialSpeed !== undefined) setSpeedState(initialSpeed);
+        el.playbackRate = nextSpeed;
+        (el as HTMLAudioElement & { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).preservesPitch = true;
+        (el as HTMLAudioElement & { webkitPreservesPitch?: boolean }).webkitPreservesPitch = true;
+        el.volume = volume;
 
-      // Lock screen / Bluetooth headphone MediaSession API
+        if (autoPlay) {
+          ensureAnalyser();
+          if (audioCtxRef.current?.state === 'suspended') {
+            audioCtxRef.current.resume().catch(() => {});
+          }
+          el.play().catch((err) => {
+            setIsPlaying(false);
+            if (err?.name !== 'AbortError') {
+              setAudioError('音频未能自动播放，请点击播放按钮。');
+            }
+          });
+          apiFetch('/api/track-progress', {
+            method: 'PATCH',
+            body: JSON.stringify({ trackId: track.id, bookId: track.bookId, incrementPlay: true }),
+          }).catch(() => {});
+          apiFetch(`/api/books/${encodeURIComponent(track.bookId)}/state`, {
+            method: 'PATCH',
+            body: JSON.stringify({ lastTrackId: track.id }),
+          }).catch(() => {});
+        }
+      })();
+
       if ('mediaSession' in navigator) {
         try {
           navigator.mediaSession.metadata = new MediaMetadata({
@@ -379,20 +600,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     audioRef.current?.pause();
   }, [clearPendingLoopTimeout]);
 
-  const seekTo = useCallback((sec: number) => {
-    const el = audioRef.current;
-    if (!el) return;
-    clearPendingLoopTimeout();
-    const clamped = Math.max(0, Math.min(el.duration || duration || 0, sec));
-    el.currentTime = clamped;
-    setCurrentTime(clamped);
-  }, [clearPendingLoopTimeout, duration]);
+  const seekTo = useCallback(
+    (sec: number) => {
+      const el = audioRef.current;
+      if (!el) return;
+      clearPendingLoopTimeout();
+      const clamped = Math.max(0, Math.min(el.duration || duration || 0, sec));
+      el.currentTime = clamped;
+      setCurrentTime(clamped);
+    },
+    [clearPendingLoopTimeout, duration]
+  );
 
-  const skipBy = useCallback((delta: number) => {
-    const el = audioRef.current;
-    if (!el) return;
-    seekTo((el.currentTime || 0) + delta);
-  }, [seekTo]);
+  const skipBy = useCallback(
+    (delta: number) => {
+      const el = audioRef.current;
+      if (!el) return;
+      seekTo((el.currentTime || 0) + delta);
+    },
+    [seekTo]
+  );
 
   const setSpeed = useCallback((s: number) => {
     const clamped = Math.max(0.5, Math.min(2.0, Number(s.toFixed(2))));
@@ -425,7 +652,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     const el = new Audio();
     el.preload = 'metadata';
-    el.crossOrigin = 'anonymous';
     audioRef.current = el;
 
     const onPlay = () => { setIsPlaying(true); setAudioError(null); };
@@ -433,7 +659,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const onLoaded = () => setDuration(el.duration || 0);
     const onError = () => {
       setIsPlaying(false);
-      setAudioError('无法加载音频：请检查电脑服务端是否运行，或离线缓存此音轨。');
+      setAudioError('无法加载音频：请将本书 MP3 导入本机离线库，或连接电脑 Wi-Fi。');
     };
     const onTime = () => {
       setCurrentTime(el.currentTime || 0);
@@ -513,17 +739,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [playNext, playPrev]);
 
-  // Focus timer ticker + auto-log study minutes every 60 seconds
-  const logMinutesNow = useCallback(async (minutes: number) => {
-    if (minutes <= 0) return;
-    try {
-      await apiFetch('/api/daily-log', {
-        method: 'POST',
-        body: JSON.stringify({ date: getLocalTodayStr(), addMinutes: minutes }),
-      });
-      bumpDashboard();
-    } catch {}
-  }, [bumpDashboard]);
+  // Focus timer ticker
+  const logMinutesNow = useCallback(
+    async (minutes: number) => {
+      if (minutes <= 0) return;
+      try {
+        await apiFetch('/api/daily-log', {
+          method: 'POST',
+          body: JSON.stringify({ date: getLocalTodayStr(), addMinutes: minutes }),
+        });
+        bumpDashboard();
+      } catch {}
+    },
+    [bumpDashboard]
+  );
 
   useEffect(() => {
     if (!timer.running) return;
@@ -548,18 +777,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => window.clearInterval(id);
   }, [timer.running, logMinutesNow, settings?.chimeEnabled, toast]);
 
-  const startTimer = useCallback((minutes: number, label = '口语专注训练') => {
-    const sec = Math.max(60, Math.round(minutes * 60));
-    elapsedUnloggedRef.current = 0;
-    setTimer({ running: true, totalSec: sec, remainingSec: sec, label });
-    toast(`已启动 ${minutes} 分钟计时：${label}`, 'info');
-  }, [toast]);
+  const startTimer = useCallback(
+    (minutes: number, label = '口语专注训练') => {
+      const sec = Math.max(60, Math.round(minutes * 60));
+      elapsedUnloggedRef.current = 0;
+      setTimer({ running: true, totalSec: sec, remainingSec: sec, label });
+      toast(`已启动 ${minutes} 分钟计时：${label}`, 'info');
+    },
+    [toast]
+  );
 
   const toggleTimer = useCallback(() => {
     setTimer((prev) => {
-      if (prev.remainingSec <= 0) {
-        return { ...prev, remainingSec: prev.totalSec, running: true };
-      }
+      if (prev.remainingSec <= 0) return { ...prev, remainingSec: prev.totalSec, running: true };
       return { ...prev, running: !prev.running };
     });
   }, []);
@@ -572,7 +802,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   }, []);
 
-  // Daily 21:00 study reminder checker (fires in-app banner + chime + OS Web Notification)
+  // In-app reminder ticker
   const triggerTestReminder = useCallback(() => {
     const isSun = new Date().getDay() === 0;
     const msg = isSun
@@ -626,9 +856,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         saveSettings,
         theme,
         toggleTheme,
-        serverConnected,
+        runtimeMode,
+        serverConnected: runtimeMode === 'server',
+        reprobeServer,
         serverModalOpen,
         setServerModalOpen,
+        cloudConfigured,
+        cloudUser,
+        syncStatus,
+        lastSyncAt,
+        syncError,
+        syncNow,
+        refreshCloudAuth,
+        signOutCloud,
         toast,
         toasts,
         currentTrack,

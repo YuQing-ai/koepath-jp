@@ -1,7 +1,24 @@
-# KoePath 声道 — 日语口语 10 个月蜕变学习客户端 & 手机 App
+# KoePath 声道 v2.0 — 日语口语 10 个月蜕变学习客户端 & 独立手机 App
 
 > 专为《日语口语 10 个月蜕变规划（COBOL 开发与云迁移赴日专版）》深度定制  
-> 周期：`2026-12-08` — `2027-09-30`（42 周） ｜ 目标：`2027 年 10 月` 赴日入职 ｜ 节奏：`每日 60 分钟`（含 30 分钟加班保底版 & 周日 45 分钟复盘版）
+> **v2.0 重磅升级**：彻底支持**手机 4G/5G/断网脱离电脑独立运行** + **任意邮箱（QQ/163/Gmail/Outlook）账号云同步进度与录音** + **Android 原生 21:00 离线闹钟**！  
+> 周期：`2026-12-08` — `2027-09-30`（42 周） ｜ 目标：`2027 年 10 月` 赴日入职 ｜ 节奏：`每日 60 分钟`
+
+---
+
+## 零、v2.0 手机独立运行 & 全邮箱账号云同步（2 分钟开通）
+
+1. **免费建私有云同步库（Supabase 永久免费档：500MB 库 + 1GB 录音桶）**：
+   - 打开 https://supabase.com 用 GitHub 一键免费登录 → **New project**（区域推荐 Tokyo / Singapore）。
+   - 进入 **SQL Editor → New query**，复制本仓库 [supabase/schema.sql](supabase/schema.sql) 全部内容并点 **Run**（自动建表、建私有录音桶并启用严格 RLS 隔离，除你本人外任何人无法读取）。
+   - （可选秒登）在 **Authentication → Providers → Email** 可关闭 `Confirm email`，注册任意邮箱后无需点确认链接直接登录。
+   - 在 **Project Settings → Data API / API Keys** 复制 **Project URL** 和 **Anon Public Key**。
+2. **填入 App 或写入 GitHub Secrets**：
+   - 方式 A：在电脑端 KoePath「账号与同步 → 配置 Supabase」填入后，用手机扫码或「复制配置码」导入，两台设备登录**同一个邮箱**即可 4G/5G/Wi-Fi 双向同步！
+   - 方式 B：将 `VITE_SUPABASE_URL` 和 `VITE_SUPABASE_ANON_KEY` 写入本仓库的 **Settings → Secrets and variables → Actions**，云端打包出来的 Android APK 将直接内置云同步配置，装好即可用任意邮箱登录！
+3. **手机脱离电脑看 PDF + 播 MP3（两种方式）**：
+   - **本地文件导入**：运行 `powershell -File scripts\export-mobile-pack.ps1 -Pack phase1` 在 `D:\07.日语口语\_手机离线导入包\phase1` 生成约 **320 MB** 轻量包（含 `Shadowing 初～中級` + `你好2` + `规划PDF`），传到手机（或手机 5G 直接从你的 Google Drive 下载），在 App「教材书架 → 离线导入」选中 PDF 和 MP3 即可永久离线翻书+跟读！
+   - **回家 Wi-Fi 一键拉取**：手机与电脑连同一 Wi-Fi 时，点任意教材的「存本机」即可一键拉取整册 PDF + 全部 MP3 到手机离线库，出门关掉电脑照常使用。
 
 ---
 

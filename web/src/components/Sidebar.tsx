@@ -6,11 +6,13 @@ import {
   CalendarCheck2,
   Briefcase,
   Mic,
-  Smartphone,
+  Cloud,
+  CloudOff,
   Moon,
   Sun,
   Timer,
-  WifiOff,
+  RefreshCw,
+  HardDrive,
 } from 'lucide-react';
 import { useApp } from '../store/AppContext';
 import { Logo } from './Logo';
@@ -24,7 +26,7 @@ const NAV_ITEMS: { id: NavTab; label: string; short: string; icon: React.FC<{ cl
   { id: 'plan', label: '42周路线图', short: '计划', icon: CalendarCheck2 },
   { id: 'cobol', label: 'COBOL 实战', short: '职场', icon: Briefcase },
   { id: 'vault', label: '录音与句本', short: '录音', icon: Mic },
-  { id: 'settings', label: '手机与提醒', short: '同步', icon: Smartphone },
+  { id: 'settings', label: '账号与同步', short: '账号', icon: Cloud },
 ];
 
 export const Sidebar: React.FC = () => {
@@ -36,8 +38,10 @@ export const Sidebar: React.FC = () => {
     timer,
     toggleTimer,
     settings,
-    serverConnected,
-    setServerModalOpen,
+    runtimeMode,
+    cloudUser,
+    syncStatus,
+    syncNow,
   } = useApp();
 
   return (
@@ -97,14 +101,27 @@ export const Sidebar: React.FC = () => {
 
         {/* Bottom Status & Timer */}
         <div className="p-3 space-y-2 border-t" style={{ borderColor: 'var(--border)' }}>
-          {!serverConnected && (
+          {cloudUser ? (
             <button
-              onClick={() => setServerModalOpen(true)}
-              className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-[11.5px] font-medium cursor-pointer"
-              style={{ background: 'var(--crimson-soft)', color: 'var(--crimson)' }}
+              onClick={() => syncNow(false)}
+              className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[11.5px] font-semibold cursor-pointer"
+              style={{ background: 'var(--teal-soft)', color: 'var(--teal)' }}
+              title={`${cloudUser.email} · 点击立即同步`}
             >
-              <WifiOff className="w-3.5 h-3.5 shrink-0" />
-              <span>服务端未连接 · 点此配置</span>
+              <span className="flex items-center gap-1.5 min-w-0">
+                <Cloud className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{cloudUser.email?.split('@')[0]}</span>
+              </span>
+              <RefreshCw className={`w-3 h-3 shrink-0 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+            </button>
+          ) : (
+            <button
+              onClick={() => setActiveTab('settings')}
+              className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-[11.5px] font-medium cursor-pointer"
+              style={{ background: 'var(--bg-subtle)', color: 'var(--text-muted)' }}
+            >
+              {runtimeMode === 'standalone' ? <HardDrive className="w-3.5 h-3.5 shrink-0" /> : <CloudOff className="w-3.5 h-3.5 shrink-0" />}
+              <span className="truncate">{runtimeMode === 'standalone' ? '独立模式 · 登录云同步' : '未登录 · 邮箱云同步'}</span>
             </button>
           )}
 

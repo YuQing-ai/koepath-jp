@@ -11,15 +11,21 @@ import {
   Eye,
   X,
   Image as ImageIcon,
+  HardDriveDownload,
+  CheckCircle2,
 } from 'lucide-react';
 import { apiFetch, resolveUrl } from '../lib/api';
+import { listLocalBooksMeta, type LocalBookMeta } from '../lib/localMediaStore';
 import { formatTime, tierBadgeStyle } from '../lib/format';
 import { useApp } from '../store/AppContext';
+import { BookImportModal } from '../components/BookImportModal';
 import type { BookItem, TrackItem } from '../types';
 
 export const LibraryPage: React.FC = () => {
-  const { openInStudio, playTrack, toast } = useApp();
+  const { openInStudio, playTrack, runtimeMode, dashboardVersion, toast } = useApp();
   const [books, setBooks] = useState<BookItem[]>([]);
+  const [localMeta, setLocalMeta] = useState<Record<string, LocalBookMeta>>({});
+  const [importBook, setImportBook] = useState<BookItem | null>(null);
   const [totalTracks, setTotalTracks] = useState(0);
   const [textbookRoot, setTextbookRoot] = useState('');
   const [hasBizImg, setHasBizImg] = useState(false);
@@ -40,13 +46,17 @@ export const LibraryPage: React.FC = () => {
   const [flaggedItems, setFlaggedItems] = useState<(TrackItem & { scoreTotal?: number; status?: string })[]>([]);
 
   const loadBooks = async () => {
-    const res = await apiFetch<{
-      books: BookItem[];
-      totalTracks: number;
-      textbookRoot: string;
-      hasBizRecommendImg: boolean;
-    }>('/api/books');
+    const [res, lm] = await Promise.all([
+      apiFetch<{
+        books: BookItem[];
+        totalTracks: number;
+        textbookRoot: string;
+        hasBizRecommendImg: boolean;
+      }>('/api/books'),
+      listLocalBooksMeta().catch(() => ({} as Record<string, LocalBookMeta>)),
+    ]);
     setBooks(res.books);
+    setLocalMeta(lm);
     setTotalTracks(res.totalTracks);
     setTextbookRoot(res.textbookRoot);
     setHasBizImg(res.hasBizRecommendImg);
@@ -54,7 +64,7 @@ export const LibraryPage: React.FC = () => {
 
   useEffect(() => {
     loadBooks().catch(() => {});
-  }, []);
+  }, [runtimeMode, dashboardVersion]);
 
   useEffect(() => {
     const q = query.trim();
@@ -240,10 +250,32 @@ export const LibraryPage: React.FC = () => {
         </div>
       </div>
 
+      {/* Standalone Offline Mode Tip Banner */}
+      {runtimeMode === 'standalone' && Object.keys(localMeta).length === 0 && (
+        <div className="kp-card px-4 py-3 border-l-4 text-[12.5px] flex flex-col sm:flex-row sm:items-center justify-between gap-2" style={{ borderLeftColor: 'var(--teal)', background: 'var(--teal-soft)' }}>
+          <div>
+            <div className="font-bold">当前为独立离线模式（无需电脑开机）</div>
+            <div className="text-[12px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+              前 2 个月只需先导入 Phase 1 核心两册（<code>Shadowing 初～中級</code> + <code>你好！日语 2</code>，约 320 MB）。点任意教材卡片右下角「离线导入」即可从手机文件 / Google Drive 导入，或回家连 Wi-Fi 一键拉取整册！
+            </div>
+          </div>
+          {books[0] && (
+            <button
+              onClick={() => setImportBook(books[0])}
+              className="px-3 py-1.5 rounded-xl text-[12px] font-bold kp-btn-primary shrink-0 self-start sm:self-center cursor-pointer"
+            >
+              导入第 1 册
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Bookshelf Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
         {filtered.map((b) => {
           const badge = tierBadgeStyle(b.tier);
+          const lm = localMeta[b.id];
+          const isSavedLocal = Boolean(lm?.hasPdf || (lm?.tracks.length || 0) > 0);
           const pct = b.trackCount > 0 ? Math.round(((b.masteredCount || 0) / b.trackCount) * 100) : 0;
           const isSkipped = b.tier === 'D';
           return (
@@ -255,16 +287,17 @@ export const LibraryPage: React.FC = () => {
               {/* Real PDF Page-1 Cover */}
               <div className="w-[88px] sm:w-[96px] shrink-0">
                 <div className="aspect-[3/4.1] rounded-lg overflow-hidden shadow-md border relative bg-slate-100 dark:bg-slate-800" style={{ borderColor: 'var(--border)' }}>
-                  {b.coverUrl ? (
+                  {b.coverUrl || lm?.coverDataUrl ? (
                     <img
-                      src={resolveUrl(b.coverUrl)}
+                      src={resolveUrl(b.coverUrl || lm?.coverDataUrl || '')}
                       alt={b.title}
                       loading="lazy"
                       className="w-full h-full object-cover object-top group-hover:scale-[1.03] transition-transform duration-300"
                     />
                   ) : (
-                    <div className="w-full h-full flex items-center justify-center p-2 text-center text-[11px] font-bold text-white" style={{ background: b.color }}>
-                      {b.title}
+                    <div className="w-full h-full flex flex-col items-center justify-center p-2 text-center text-[11px] font-bold text-white" style={{ background: `linear-gradient(155deg, ${b.color}, #0F2942)` }}>
+                      <span className="text-[9.5px] opacity-80 mb-1">{b.level}</span>
+                      <span className="leading-snug font-jp">{b.title}</span>
                     </div>
                   )}
                   <span
@@ -273,6 +306,11 @@ export const LibraryPage: React.FC = () => {
                   >
                     {b.tierLabel}
                   </span>
+                  {isSavedLocal && (
+                    <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded text-[9px] font-bold bg-teal-600 text-white shadow-xs flex items-center gap-0.5">
+                      <CheckCircle2 className="w-2.5 h-2.5" /> 离线
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -294,13 +332,28 @@ export const LibraryPage: React.FC = () => {
                 </div>
 
                 <div className="mt-2.5 space-y-1.5">
-                  <div className="flex items-center gap-3 text-[11px] tabular-nums" style={{ color: 'var(--text-soft)' }}>
-                    <span className="flex items-center gap-1"><BookOpen className="w-3 h-3" /> {b.pages}页</span>
-                    {b.trackCount > 0 ? (
-                      <span className="flex items-center gap-1"><Headphones className="w-3 h-3" /> {b.trackCount}轨 · {b.durationHint}</span>
-                    ) : (
-                      <span>参考规划 PDF</span>
-                    )}
+                  <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums" style={{ color: 'var(--text-soft)' }}>
+                    <div className="flex items-center gap-2.5 min-w-0 truncate">
+                      <span className="flex items-center gap-1 shrink-0"><BookOpen className="w-3 h-3" /> {b.pages}页</span>
+                      {b.trackCount > 0 ? (
+                        <span className="flex items-center gap-1 truncate"><Headphones className="w-3 h-3 shrink-0" /> {b.trackCount}轨</span>
+                      ) : b.id === 'plan-pdf' ? (
+                        <span>参考 PDF</span>
+                      ) : (
+                        <span style={{ color: 'var(--amber)' }}>待导入</span>
+                      )}
+                    </div>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setImportBook(b);
+                      }}
+                      className="px-2 py-0.5 rounded-lg text-[10.5px] font-semibold kp-btn-ghost inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                      title="导入手机本地 PDF/MP3 或从电脑拉取整册离线保存"
+                    >
+                      <HardDriveDownload className="w-3 h-3" style={{ color: 'var(--teal)' }} />
+                      <span>{isSavedLocal ? '管理离线' : runtimeMode === 'server' ? '存本机' : '离线导入'}</span>
+                    </button>
                   </div>
                   {b.trackCount > 0 && (
                     <div>
@@ -407,6 +460,12 @@ export const LibraryPage: React.FC = () => {
           </div>
         </div>
       )}
+      {/* Local Offline Textbook Import / Pull Modal */}
+      <BookImportModal
+        book={importBook}
+        onClose={() => setImportBook(null)}
+        onUpdated={() => { loadBooks().catch(() => {}); }}
+      />
     </div>
   );
 };

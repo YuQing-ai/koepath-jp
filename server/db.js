@@ -151,6 +151,11 @@ function createDatabase(projectRoot) {
 
   const now = () => new Date().toISOString();
 
+  // Lightweight v2.0 schema migrations for cloud sync compatibility (safe on existing DBs)
+  try { db.exec('ALTER TABLE recordings ADD COLUMN cloud_path TEXT'); } catch {}
+  try { db.exec('ALTER TABLE stuck_phrases ADD COLUMN updated_at TEXT'); } catch {}
+  try { db.exec('ALTER TABLE settings ADD COLUMN updated_at TEXT'); } catch {}
+
   // Default settings (only insert if missing)
   const defaultSettings = {
     textbookRoot: DEFAULT_TEXTBOOK_ROOT,
@@ -218,21 +223,27 @@ function createDatabase(projectRoot) {
 
   function updateSettings(patch) {
     const upsert = db.prepare(
-      'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+      'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
     );
     const allowed = new Set(Object.keys(defaultSettings));
+    const ts = now();
     for (const [k, v] of Object.entries(patch || {})) {
       if (!allowed.has(k)) continue;
-      upsert.run(k, String(v));
+      upsert.run(k, String(v), ts);
     }
     return getSettings();
   }
 
   function exportAll() {
+    const tombRow = db.prepare('SELECT value FROM settings WHERE key = ?').get('_tombstones');
+    let tombstones = { recordings: [], phrases: [], bookmarks: [], custom_vocab: [] };
+    if (tombRow) {
+      try { tombstones = { ...tombstones, ...JSON.parse(tombRow.value) }; } catch {}
+    }
     return {
-      version: 1,
+      version: 2,
       exportedAt: now(),
-      settings: db.prepare('SELECT * FROM settings').all(),
+      settings: db.prepare('SELECT * FROM settings').all().filter((r) => !r.key.startsWith('_')),
       book_state: db.prepare('SELECT * FROM book_state').all(),
       pdf_bookmarks: db.prepare('SELECT * FROM pdf_bookmarks').all(),
       track_progress: db.prepare('SELECT * FROM track_progress').all(),
@@ -245,7 +256,17 @@ function createDatabase(projectRoot) {
       custom_vocab: db.prepare('SELECT * FROM custom_vocab').all(),
       interview_scripts: db.prepare('SELECT * FROM interview_scripts').all(),
       interview_answers: db.prepare('SELECT * FROM interview_answers').all(),
+      tombstones,
     };
+  }
+
+  function recordTombstone(bucket, id) {
+    const row = db.prepare('SELECT value FROM settings WHERE key = ?').get('_tombstones');
+    let t = { recordings: [], phrases: [], bookmarks: [], custom_vocab: [] };
+    if (row) { try { t = { ...t, ...JSON.parse(row.value) }; } catch {} }
+    t[bucket] = Array.from(new Set([...(t[bucket] || []), id]));
+    db.prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
+      .run('_tombstones', JSON.stringify(t), now());
   }
 
   function importBackup(payload) {
@@ -261,7 +282,19 @@ function createDatabase(projectRoot) {
           stmt.run(...cols.map((c) => (r[c] === undefined ? null : r[c])));
         }
       };
-      replaceTable('settings', ['key', 'value'], payload.settings);
+      if (Array.isArray(payload.settings)) {
+        const upsertSet = db.prepare(
+          'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+        );
+        for (const r of payload.settings) {
+          if (!r?.key || String(r.key).startsWith('_')) continue;
+          upsertSet.run(String(r.key), String(r.value ?? ''), r.updated_at || now());
+        }
+      }
+      if (payload.tombstones && typeof payload.tombstones === 'object') {
+        db.prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
+          .run('_tombstones', JSON.stringify(payload.tombstones), now());
+      }
       replaceTable('book_state', ['book_id', 'last_page', 'last_track_id', 'updated_at'], payload.book_state);
       replaceTable('pdf_bookmarks', ['id', 'book_id', 'page', 'label', 'track_id', 'created_at'], payload.pdf_bookmarks);
       replaceTable(
@@ -272,7 +305,33 @@ function createDatabase(projectRoot) {
       replaceTable('week_progress', ['week', 'completed', 'note', 'updated_at'], payload.week_progress);
       replaceTable('kpi_progress', ['kpi_id', 'completed', 'updated_at'], payload.kpi_progress);
       replaceTable('daily_logs', ['date', 'minutes', 'mode', 'completed_tasks_json', 'checked_in', 'note', 'updated_at'], payload.daily_logs);
-      replaceTable('stuck_phrases', ['id', 'jp', 'kana', 'zh', 'better_jp', 'category', 'source', 'book_id', 'track_id', 'page', 'mastered', 'note', 'created_at'], payload.stuck_phrases);
+      if (Array.isArray(payload.recordings)) {
+        const upsertRec = db.prepare(`
+          INSERT INTO recordings (id, kind, title, book_id, track_id, month_key, date, filename, mime_type, duration_sec, size_bytes, score_total, note, created_at, cloud_path)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            note = excluded.note,
+            score_total = excluded.score_total,
+            cloud_path = COALESCE(excluded.cloud_path, recordings.cloud_path)
+        `);
+        const keepIds = new Set();
+        for (const r of payload.recordings) {
+          if (!r?.id || r.deleted) continue;
+          keepIds.add(r.id);
+          upsertRec.run(
+            r.id, r.kind || 'monologue', r.title || '', r.book_id ?? null, r.track_id ?? null, r.month_key ?? null,
+            r.date || '', r.filename || `${r.id}.webm`, r.mime_type || 'audio/webm',
+            r.duration_sec ?? 0, r.size_bytes ?? 0, r.score_total ?? null, r.note || '',
+            r.created_at || now(), r.cloud_path ?? null
+          );
+        }
+        const delIds = payload.tombstones?.recordings || [];
+        for (const did of delIds) {
+          db.prepare('DELETE FROM recordings WHERE id = ?').run(String(did));
+        }
+      }
+      replaceTable('stuck_phrases', ['id', 'jp', 'kana', 'zh', 'better_jp', 'category', 'source', 'book_id', 'track_id', 'page', 'mastered', 'note', 'created_at', 'updated_at'], payload.stuck_phrases);
       replaceTable('vocab_state', ['vocab_id', 'status', 'review_count', 'updated_at'], payload.vocab_state);
       replaceTable('custom_vocab', ['id', 'jp', 'kana', 'zh', 'cat', 'pitch', 'example', 'example_zh', 'created_at'], payload.custom_vocab);
       replaceTable('interview_scripts', ['key', 'title', 'target_sec', 'content', 'updated_at'], payload.interview_scripts);
@@ -292,6 +351,7 @@ function createDatabase(projectRoot) {
     now,
     getSettings,
     updateSettings,
+    recordTombstone,
     exportAll,
     importBackup,
   };

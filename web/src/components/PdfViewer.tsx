@@ -108,14 +108,19 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       docRef.current = null;
     }
 
-    const loadingTask = pdfjsLib.getDocument({
-      url: pdfUrl,
-      rangeChunkSize: 65536 * 4,
-      disableAutoFetch: true,
-      disableStream: true,
-      disableRange: false,
-      cMapPacked: true,
-    });
+    const isBlob = pdfUrl.startsWith('blob:') || pdfUrl.startsWith('data:');
+    const loadingTask = pdfjsLib.getDocument(
+      isBlob
+        ? { url: pdfUrl, cMapPacked: true }
+        : {
+            url: pdfUrl,
+            rangeChunkSize: 65536 * 4,
+            disableAutoFetch: true,
+            disableStream: true,
+            disableRange: false,
+            cMapPacked: true,
+          }
+    );
 
     loadingTask.onProgress = (p: { loaded: number; total?: number }) => {
       if (cancelled) return;

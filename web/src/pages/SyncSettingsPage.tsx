@@ -17,8 +17,22 @@ import {
   Server,
   Play,
   ExternalLink,
+  HardDrive,
+  Wifi,
 } from 'lucide-react';
-import { apiFetch, getServerBase, resolveUrl } from '../lib/api';
+import staticData from '../data/staticData.json';
+import {
+  apiFetch,
+  getConnectionPref,
+  getServerBase,
+  resolveUrl,
+  setConnectionPref,
+  type ConnectionPref,
+} from '../lib/api';
+import { loadLocalState } from '../lib/localDb';
+import { listLocalBooksMeta, type LocalBookMeta } from '../lib/localMediaStore';
+import { hasNativeNotifications } from '../lib/nativeNotifications';
+import { buildClientIcs } from '../lib/planEngine';
 import {
   cacheAudioTracks,
   clearAllCachedAudio,
@@ -27,8 +41,11 @@ import {
   removeCachedTrack,
   type CachedAudioMeta,
 } from '../lib/offlineCache';
-import { formatBytes } from '../lib/format';
+import { formatBytes, getLocalTodayStr } from '../lib/format';
 import { useApp } from '../store/AppContext';
+import { AccountSyncCard } from '../components/AccountSyncCard';
+import { BookImportModal } from '../components/BookImportModal';
+import type { BookItem } from '../types';
 
 interface NetworkInfo {
   port: number;
@@ -50,11 +67,39 @@ interface OfflinePackInfo {
   items: { trackId: string; bookId: string; title: string; size: number; url: string }[];
 }
 
+function downloadBlobFile(content: string, filename: string, mime: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
 export const SyncSettingsPage: React.FC = () => {
-  const { settings, saveSettings, theme, toggleTheme, triggerTestReminder, setServerModalOpen, toast, bumpDashboard } = useApp();
+  const {
+    settings,
+    saveSettings,
+    theme,
+    toggleTheme,
+    triggerTestReminder,
+    setServerModalOpen,
+    runtimeMode,
+    reprobeServer,
+    toast,
+    bumpDashboard,
+  } = useApp();
+
   const [net, setNet] = useState<NetworkInfo | null>(null);
   const [selectedUrl, setSelectedUrl] = useState('');
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [connPref, setConnPrefState] = useState<ConnectionPref>(() => getConnectionPref());
+
+  // On-device imported books overview
+  const [localBooks, setLocalBooks] = useState<Record<string, LocalBookMeta>>({});
+  const [allBooks, setAllBooks] = useState<BookItem[]>([]);
+  const [importTarget, setImportTarget] = useState<BookItem | null>(null);
 
   // Reminder draft
   const [remEnabled, setRemEnabled] = useState(true);
@@ -62,8 +107,9 @@ export const SyncSettingsPage: React.FC = () => {
   const [sunTime, setSunTime] = useState('21:00');
   const [chimeEnabled, setChimeEnabled] = useState(true);
   const [notifPerm, setNotifPerm] = useState<string>(typeof Notification !== 'undefined' ? Notification.permission : 'unsupported');
+  const isNativeNotif = hasNativeNotifications();
 
-  // Offline commute pack
+  // Offline commute pack (Wi-Fi SW cache)
   const [packWeek, setPackWeek] = useState(1);
   const [packInfo, setPackInfo] = useState<OfflinePackInfo | null>(null);
   const [cached, setCached] = useState<CachedAudioMeta[]>(() => listCachedAudioMeta());
@@ -86,22 +132,41 @@ export const SyncSettingsPage: React.FC = () => {
     }
   }, [settings]);
 
+  const loadLocalOverview = async () => {
+    const [lm, bRes] = await Promise.all([
+      listLocalBooksMeta().catch(() => ({} as Record<string, LocalBookMeta>)),
+      apiFetch<{ books: BookItem[] }>('/api/books').catch(() => ({ books: [] as BookItem[] })),
+    ]);
+    setLocalBooks(lm);
+    setAllBooks(bRes.books);
+  };
+
   const loadNetwork = async (urlOverride?: string) => {
+    if (runtimeMode !== 'server') {
+      setNet(null);
+      return;
+    }
     const q = urlOverride ? `?url=${encodeURIComponent(urlOverride)}` : '';
-    const data = await apiFetch<NetworkInfo>(`/api/network${q}`);
+    const data = await apiFetch<NetworkInfo | null>(`/api/network${q}`);
     setNet(data);
-    setSelectedUrl(data.selectedUrl);
+    if (data) setSelectedUrl(data.selectedUrl);
   };
 
   useEffect(() => {
+    loadLocalOverview();
     loadNetwork().catch(() => {});
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runtimeMode]);
 
   useEffect(() => {
+    if (runtimeMode !== 'server') {
+      setPackInfo(null);
+      return;
+    }
     apiFetch<OfflinePackInfo>(`/api/offline-pack/${packWeek}`)
       .then(setPackInfo)
       .catch(() => setPackInfo(null));
-  }, [packWeek]);
+  }, [packWeek, runtimeMode]);
 
   const copyLanUrl = async () => {
     if (!selectedUrl) return;
@@ -111,9 +176,23 @@ export const SyncSettingsPage: React.FC = () => {
     window.setTimeout(() => setCopiedUrl(false), 1800);
   };
 
+  const handleModePref = async (pref: ConnectionPref) => {
+    setConnectionPref(pref);
+    setConnPrefState(pref);
+    const actual = await reprobeServer();
+    toast(
+      pref === 'standalone'
+        ? '已切换为「纯独立运行模式」（不连接电脑，完全离线/流量可用）'
+        : actual === 'server'
+          ? '已连接到电脑服务端！'
+          : '未探测到电脑服务端，当前自动运行在独立模式',
+      'info'
+    );
+  };
+
   const requestNotifPerm = async () => {
     if (typeof Notification === 'undefined') {
-      toast('当前环境不支持网页通知，建议使用下方 .ics 导入系统日历或桌面托盘提醒', 'warn');
+      toast('请使用系统日历 .ics 或原生 Android App 系统通知', 'warn');
       return;
     }
     const p = await Notification.requestPermission();
@@ -128,13 +207,38 @@ export const SyncSettingsPage: React.FC = () => {
       sundayReminderTime: sunTime,
       chimeEnabled,
     });
-    toast(`提醒设置已保存（每日 ${remTime} / 周日 ${sunTime}）`, 'success');
+    toast(
+      isNativeNotif
+        ? `已写入手机系统离线定时闹钟（每日 ${remTime} / 周日 ${sunTime}）✓`
+        : `提醒设置已保存（每日 ${remTime} / 周日 ${sunTime}）`,
+      'success'
+    );
+  };
+
+  const exportIcs = () => {
+    if (runtimeMode === 'server') {
+      window.open(resolveUrl('/api/reminders/ics'), '_blank');
+      return;
+    }
+    const ics = buildClientIcs(remTime, sunTime);
+    downloadBlobFile(ics, 'KoePath_JP_42Weeks_Reminders.ics', 'text/calendar;charset=utf-8');
+    toast('已导出 42 周离线日历 .ics 文件！导入手机日历即可', 'success');
+  };
+
+  const exportBackupJson = async () => {
+    if (runtimeMode === 'server') {
+      window.open(resolveUrl('/api/backup/export'), '_blank');
+      return;
+    }
+    const data = loadLocalState();
+    downloadBlobFile(JSON.stringify(data, null, 2), `KoePath_Backup_${getLocalTodayStr()}.json`, 'application/json;charset=utf-8');
+    toast('已导出本机进度 JSON 备份 ✓', 'success');
   };
 
   const downloadWeekPack = async () => {
     if (!packInfo || packInfo.items.length === 0) return;
     if (!isCacheAvailable()) {
-      toast('当前浏览器不支持离线 Cache（建议在 HTTPS / 本机 / PWA 独立模式下使用）', 'warn');
+      toast('当前浏览器不支持离线 Cache（建议改用上方「导入/整册离线保存」）', 'warn');
       return;
     }
     try {
@@ -164,94 +268,109 @@ export const SyncSettingsPage: React.FC = () => {
   };
 
   const totalCachedBytes = cached.reduce((a, b) => a + (b.size || 0), 0);
+  const localBookList = Object.values(localBooks);
+  const totalLocalBookBytes = localBookList.reduce((a, b) => a + (b.pdfSize || 0) + (b.totalAudioBytes || 0), 0);
+  const totalLocalBookTracks = localBookList.reduce((a, b) => a + b.tracks.length, 0);
+  const coreBookIds = ['shadow-1', 'nihao-2', 'plan-pdf', 'shadow-2', 'dekiru-3', 'marugoto-b1-1', 'marugoto-b1-2'];
 
   return (
     <div className="p-4 lg:p-6 max-w-6xl mx-auto space-y-5 pb-28 lg:pb-24">
       <div>
-        <h1 className="text-[22px] lg:text-[25px] font-extrabold tracking-tight">手机 App 互联 · 每日提醒 · 系统设置</h1>
+        <h1 className="text-[22px] lg:text-[25px] font-extrabold tracking-tight">账号云同步 · 独立离线库 · 提醒设置</h1>
         <p className="text-[12.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
-          桌面端与手机端实时共享同一份 SQLite 学习进度、录音档案与 4.49 GB 教材曲库
+          KoePath v2.0 支持手机 4G/5G/断网彻底独立运行，电脑与手机登录同一邮箱即可双向同步进度与录音
         </p>
       </div>
 
-      {/* 1. Mobile App QR Pairing */}
-      <section className="kp-card p-5 grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
-        <div className="lg:col-span-8 space-y-3">
-          <div className="flex items-center gap-2">
+      {/* 1. Universal Email Cloud Account & Two-Way Sync */}
+      <AccountSyncCard />
+
+      {/* 2. Standalone Mode & On-Device Offline Textbook Library */}
+      <section className="kp-card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
             <span className="w-8 h-8 rounded-xl flex items-center justify-center" style={{ background: 'var(--teal-soft)', color: 'var(--teal)' }}>
-              <Smartphone className="w-4 h-4" />
+              <HardDrive className="w-4 h-4" />
             </span>
             <div>
-              <h2 className="font-extrabold text-[16px]">手机移动 App 一键扫码安装（iOS & Android）</h2>
-              <div className="text-[11.5px]" style={{ color: 'var(--text-soft)' }}>手机与电脑连接同一个 Wi-Fi，扫码即可直接看 PDF + 播全部 4,944 个 MP3 + 同步打卡</div>
+              <h2 className="font-extrabold text-[16px]">手机独立离线教材库（电脑关机也能看 PDF + 播 MP3）</h2>
+              <div className="text-[11.5px]" style={{ color: 'var(--text-soft)' }}>
+                本机已保存 <strong>{localBookList.length}</strong> 册教材 · <strong>{totalLocalBookTracks}</strong> 轨音频 · 占用 {formatBytes(totalLocalBookBytes)}
+              </div>
             </div>
           </div>
 
-          {net && (
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <select
-                  value={selectedUrl}
-                  onChange={(e) => loadNetwork(e.target.value)}
-                  className="kp-input px-3 py-2 text-[13px] font-mono font-semibold flex-1 min-w-[210px]"
-                >
-                  {net.interfaces.map((ifc) => (
-                    <option key={ifc.url} value={ifc.url}>
-                      {ifc.url} ({ifc.name}{ifc.isVpnOrVirtual ? ' · VPN/虚拟网卡' : ' · 推荐局域网'})
-                    </option>
-                  ))}
-                  {net.interfaces.length === 0 && <option value={net.localUrl}>{net.localUrl}</option>}
-                </select>
-                <button onClick={copyLanUrl} className="px-3.5 py-2 rounded-xl text-[12.5px] font-bold kp-btn-primary flex items-center gap-1.5 cursor-pointer">
-                  {copiedUrl ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                  <span>{copiedUrl ? '已复制' : '复制地址'}</span>
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[12px]">
-                <div className="p-3 rounded-xl kp-subtle space-y-1">
-                  <div className="font-bold">🍎 iPhone（iOS Safari）添加到桌面 App</div>
-                  <div style={{ color: 'var(--text-muted)' }}>扫码打开 → 点底部「分享」图标 → 「添加到主屏幕」→ 桌面生成独立 KoePath 图标，全屏无地址栏！</div>
-                </div>
-                <div className="p-3 rounded-xl kp-subtle space-y-1">
-                  <div className="font-bold">🤖 Android（Chrome / Edge）安装 App</div>
-                  <div style={{ color: 'var(--text-muted)' }}>扫码打开 → 点右上角菜单 → 「安装应用 / 添加到主屏幕」；也可用内置 <code>mobile-android/</code> Capacitor 工程打包原生 APK！</div>
-                </div>
-              </div>
-
-              {net.hasVpn && (
-                <div className="p-2.5 rounded-xl text-[11.5px] flex items-start gap-2" style={{ background: 'var(--amber-soft)', color: 'var(--amber)' }}>
-                  <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>
-                    检测到电脑当前运行了 VPN（已自动优先选中真实 Wi-Fi 地址 <code>{net.primaryUrl}</code>）。若手机打不开，请在 VPN 中开启「允许局域网连接 (LAN)」，并右键管理员运行项目目录 <code>scripts\allow-lan-firewall.bat</code> 放行 3210 端口。
-                  </span>
-                </div>
-              )}
-            </div>
-          )}
+          <div className="flex items-center gap-1.5 text-[11.5px]">
+            {(
+              [
+                ['auto', '自动切换'],
+                ['standalone', '始终独立运行'],
+                ['server', '优先连电脑'],
+              ] as const
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                onClick={() => handleModePref(k)}
+                className="px-2.5 py-1 rounded-lg font-semibold border cursor-pointer"
+                style={{
+                  background: connPref === k ? 'var(--indigo-soft)' : 'transparent',
+                  color: connPref === k ? 'var(--indigo)' : 'var(--text-muted)',
+                  borderColor: connPref === k ? 'var(--indigo)' : 'var(--border)',
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
 
-        {/* SVG QR Code */}
-        <div className="lg:col-span-4 flex flex-col items-center justify-center">
-          <div className="p-3 rounded-2xl bg-white shadow-md border border-slate-200">
-            {net?.qrSvg ? (
-              <div className="w-[180px] h-[180px] [&>svg]:w-full [&>svg]:h-full" dangerouslySetInnerHTML={{ __html: net.qrSvg }} />
-            ) : (
-              <div className="w-[180px] h-[180px] flex items-center justify-center text-xs text-slate-400">生成二维码中…</div>
-            )}
-          </div>
-          <div className="text-[11px] font-mono mt-2" style={{ color: 'var(--text-soft)' }}>{selectedUrl || 'http://192.168.20.33:3210'}</div>
-          <button
-            onClick={() => setServerModalOpen(true)}
-            className="mt-1.5 text-[11.5px] underline flex items-center gap-1 cursor-pointer"
-            style={{ color: 'var(--teal)' }}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          {coreBookIds.map((bid) => {
+            const b = allBooks.find((x) => x.id === bid);
+            if (!b) return null;
+            const lm = localBooks[bid];
+            const saved = Boolean(lm?.hasPdf || (lm?.tracks.length || 0) > 0);
+            return (
+              <div
+                key={bid}
+                className="rounded-xl border p-3 flex flex-col justify-between gap-2"
+                style={{
+                  borderColor: saved ? 'var(--teal)' : 'var(--border)',
+                  background: saved ? 'color-mix(in srgb, var(--teal-soft) 35%, var(--surface))' : 'var(--surface-hover)',
+                }}
+              >
+                <div>
+                  <div className="font-bold text-[13px] font-jp truncate">{b.title}</div>
+                  <div className="text-[11px] mt-0.5 tabular-nums" style={{ color: 'var(--text-soft)' }}>
+                    {saved
+                      ? `PDF ${lm.hasPdf ? '✓' : '—'} · ${lm.tracks.length} 轨 (${formatBytes((lm.pdfSize || 0) + lm.totalAudioBytes)})`
+                      : b.phaseHint}
+                  </div>
+                </div>
+                <button
+                  onClick={() => setImportTarget(b)}
+                  className="w-full py-1.5 rounded-lg text-[11.5px] font-semibold kp-btn-ghost cursor-pointer"
+                >
+                  {saved ? '管理离线文件' : runtimeMode === 'server' ? '拉取到本机 / 导入' : '导入 PDF / MP3'}
+                </button>
+              </div>
+            );
+          })}
+          <a
+            href={staticData.GDRIVE_FOLDER_URL}
+            target="_blank"
+            rel="noreferrer"
+            className="rounded-xl border border-dashed p-3 flex flex-col justify-center items-center text-center gap-1 hover:border-teal-500 transition-colors"
+            style={{ borderColor: 'var(--border-strong)' }}
           >
-            <Server className="w-3 h-3" /> {getServerBase() ? `当前连向：${getServerBase()}` : '切换自定义服务器 IP（原生 APK 用）'}
-          </button>
+            <ExternalLink className="w-4 h-4" style={{ color: 'var(--teal)' }} />
+            <div className="font-bold text-[12.5px]">打开 Google Drive 教材库</div>
+            <div className="text-[10.5px]" style={{ color: 'var(--text-soft)' }}>手机 4G/5G 随时下载单册导入</div>
+          </a>
         </div>
       </section>
 
-      {/* 2. Daily Reminders + .ics Export */}
+      {/* 3. Daily Reminders + Native Android Alarms + .ics Export */}
       <section className="kp-card p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -259,21 +378,24 @@ export const SyncSettingsPage: React.FC = () => {
               <Bell className="w-4 h-4" />
             </span>
             <div>
-              <h2 className="font-extrabold text-[16px]">每日学习计划提醒（电脑托盘 + 手机离线日历）</h2>
-              <div className="text-[11.5px]" style={{ color: 'var(--text-soft)' }}>已默认对齐你设定的每晚 21:00 节奏（含 7 组 Google Calendar 行程 & Antigravity 21:00 守护任务）</div>
+              <h2 className="font-extrabold text-[16px]">每日学习计划提醒（{isNativeNotif ? 'Android 系统离线闹钟' : '电脑托盘 + 手机离线日历'}）</h2>
+              <div className="text-[11.5px]" style={{ color: 'var(--text-soft)' }}>
+                {isNativeNotif
+                  ? '已接入 Android 原生本地通知：保存时间后，即使关闭 App、手机断网、电脑关机也会每晚准时提醒！'
+                  : '已默认对齐每晚 21:00 节奏（同步包含 Google Calendar 7 组行程 & Antigravity 21:00 守护）'}
+              </div>
             </div>
           </div>
           <div className="flex items-center gap-2">
             <button onClick={triggerTestReminder} className="px-3 py-1.5 rounded-xl text-[12px] font-semibold kp-btn-ghost flex items-center gap-1 cursor-pointer">
               <Play className="w-3.5 h-3.5" /> 测试提醒弹窗
             </button>
-            <a
-              href={resolveUrl('/api/reminders/ics')}
-              download="KoePath_JP_42Weeks_Reminders.ics"
-              className="px-3.5 py-1.5 rounded-xl text-[12px] font-bold kp-btn-primary flex items-center gap-1.5"
+            <button
+              onClick={exportIcs}
+              className="px-3.5 py-1.5 rounded-xl text-[12px] font-bold kp-btn-primary flex items-center gap-1.5 cursor-pointer"
             >
               <CalendarPlus className="w-3.5 h-3.5" /> 导出 .ics 手机离线日历
-            </a>
+            </button>
           </div>
         </div>
 
@@ -298,19 +420,23 @@ export const SyncSettingsPage: React.FC = () => {
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
           <div className="flex items-center gap-3 flex-wrap" style={{ color: 'var(--text-muted)' }}>
-            <span>
-              系统通知权限：
-              <strong style={{ color: notifPerm === 'granted' ? 'var(--teal)' : 'var(--amber)' }}>
-                {notifPerm === 'granted' ? '已授权 ✓' : notifPerm === 'denied' ? '已拒绝' : '未请求'}
-              </strong>
-            </span>
-            {notifPerm !== 'granted' && notifPerm !== 'unsupported' && (
-              <button onClick={requestNotifPerm} className="underline font-semibold cursor-pointer" style={{ color: 'var(--teal)' }}>
-                点此授权弹窗通知
-              </button>
+            {!isNativeNotif && (
+              <>
+                <span>
+                  通知权限：
+                  <strong style={{ color: notifPerm === 'granted' ? 'var(--teal)' : 'var(--amber)' }}>
+                    {notifPerm === 'granted' ? '已授权 ✓' : notifPerm === 'denied' ? '已拒绝' : '未请求'}
+                  </strong>
+                </span>
+                {notifPerm !== 'granted' && notifPerm !== 'unsupported' && (
+                  <button onClick={requestNotifPerm} className="underline font-semibold cursor-pointer" style={{ color: 'var(--teal)' }}>
+                    点此授权弹窗通知
+                  </button>
+                )}
+              </>
             )}
             <a
-              href="https://drive.google.com/file/d/1IrrqWE3Kk_FOERMRJ2I9ME7XDtLbJOgj/view?usp=drivesdk"
+              href={staticData.GDRIVE_PLAN_PDF_URL}
               target="_blank"
               rel="noreferrer"
               className="underline inline-flex items-center gap-1"
@@ -325,94 +451,159 @@ export const SyncSettingsPage: React.FC = () => {
         </div>
       </section>
 
-      {/* 3. Commute Offline Audio Pack Manager */}
-      <section className="kp-card p-5 space-y-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      {/* 4. Optional Home Wi-Fi / Tailscale LAN Pairing */}
+      <section className="kp-card p-5 grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
+        <div className="lg:col-span-8 space-y-3">
           <div className="flex items-center gap-2">
             <span className="w-8 h-8 rounded-xl flex items-center justify-center" style={{ background: 'var(--indigo-soft)', color: 'var(--indigo)' }}>
-              <DownloadCloud className="w-4 h-4" />
+              {runtimeMode === 'server' ? <Smartphone className="w-4 h-4" /> : <Wifi className="w-4 h-4" />}
             </span>
             <div>
-              <h2 className="font-extrabold text-[16px]">地铁通勤离线音频包（按周一键缓存）</h2>
+              <h2 className="font-extrabold text-[16px]">可选：局域网 Wi-Fi 直连电脑（快速拉取整册大教材）</h2>
               <div className="text-[11.5px]" style={{ color: 'var(--text-soft)' }}>
-                出门前缓存本周 Shadowing MP3，脱离 Wi-Fi 也能倍速播放 + A-B 复读 + 锁屏切歌
+                {runtimeMode === 'server'
+                  ? '电脑服务端运行中 · 手机同 Wi-Fi 扫码可直接流式播全部 4,944 轨，或一键拉取整册存进手机离线库'
+                  : '当前为手机独立运行模式（无需电脑）。回家连上同一 Wi-Fi 后可在此填入电脑局域网 IP 快速拉取教材'}
               </div>
             </div>
           </div>
-          <span className="text-[11.5px] tabular-nums font-semibold px-2.5 py-1 rounded-full" style={{ background: 'var(--bg-subtle)' }}>
-            本机已存 {cached.length} 轨 · {formatBytes(totalCachedBytes)}
-          </span>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <select value={packWeek} onChange={(e) => setPackWeek(Number(e.target.value))} className="kp-input px-3 py-2 text-[13px] font-semibold">
-            {Array.from({ length: 42 }, (_, i) => i + 1).map((w) => (
-              <option key={w} value={w}>第 W{w} 周核心音轨</option>
-            ))}
-          </select>
-          {packInfo && (
-            <span className="text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
-              {packInfo.label} · 共 <strong>{packInfo.count}</strong> 轨 ({formatBytes(packInfo.totalBytes)})
-            </span>
-          )}
-          <button
-            onClick={downloadWeekPack}
-            disabled={Boolean(dlProgress) || !packInfo?.count}
-            className="ml-auto px-4 py-2 rounded-xl text-[12.5px] font-bold kp-btn-primary cursor-pointer disabled:opacity-50"
-          >
-            {dlProgress ? `缓存中 ${dlProgress}…` : `缓存 W${packWeek} 离线包`}
-          </button>
-          {cached.length > 0 && (
-            <button
-              onClick={() => clearAllCachedAudio().then(() => { setCached([]); toast('已清空所有离线音频缓存', 'info'); })}
-              className="px-3 py-2 rounded-xl text-[12px] text-red-500 border border-red-300 dark:border-red-900 cursor-pointer"
-            >
-              清空缓存
-            </button>
-          )}
-        </div>
-
-        {cached.length > 0 && (
-          <div className="max-h-40 overflow-y-auto divide-y rounded-xl border px-3" style={{ borderColor: 'var(--border)' }}>
-            {cached.map((c) => (
-              <div key={c.trackId} className="py-1.5 flex items-center justify-between text-[12px] gap-2">
-                <span className="truncate font-jp">{c.title}</span>
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-soft)' }}>{formatBytes(c.size)}</span>
-                  <button
-                    onClick={() => removeCachedTrack(c.trackId, c.url).then(() => setCached(listCachedAudioMeta()))}
-                    className="p-1 text-red-500 cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+          {net ? (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={selectedUrl}
+                  onChange={(e) => loadNetwork(e.target.value)}
+                  className="kp-input px-3 py-2 text-[13px] font-mono font-semibold flex-1 min-w-[210px]"
+                >
+                  {net.interfaces.map((ifc) => (
+                    <option key={ifc.url} value={ifc.url}>
+                      {ifc.url} ({ifc.name}{ifc.isVpnOrVirtual ? ' · VPN/虚拟网卡' : ' · 推荐局域网'})
+                    </option>
+                  ))}
+                  {net.interfaces.length === 0 && <option value={net.localUrl}>{net.localUrl}</option>}
+                </select>
+                <button onClick={copyLanUrl} className="px-3.5 py-2 rounded-xl text-[12.5px] font-bold kp-btn-primary flex items-center gap-1.5 cursor-pointer">
+                  {copiedUrl ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                  <span>{copiedUrl ? '已复制' : '复制地址'}</span>
+                </button>
               </div>
-            ))}
+              {net.hasVpn && (
+                <div className="p-2.5 rounded-xl text-[11.5px] flex items-start gap-2" style={{ background: 'var(--amber-soft)', color: 'var(--amber)' }}>
+                  <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>
+                    检测到 VPN 运行中（已优先选中真实 Wi-Fi 地址 <code>{net.primaryUrl}</code>）。若局域网扫码连不上，请在 VPN 开启 Allow LAN 并以管理员运行 <code>scripts\allow-lan-firewall.bat</code>。
+                  </span>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => setServerModalOpen(true)}
+                className="px-3.5 py-2 rounded-xl text-[12.5px] font-semibold kp-btn-ghost inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Server className="w-3.5 h-3.5" />
+                <span>{getServerBase() ? `电脑地址：${getServerBase()}（点击修改）` : '配置电脑 Wi-Fi / Tailscale 地址（可选）'}</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {net?.qrSvg && (
+          <div className="lg:col-span-4 flex flex-col items-center justify-center">
+            <div className="p-3 rounded-2xl bg-white shadow-md border border-slate-200">
+              <div className="w-[164px] h-[164px] [&>svg]:w-full [&>svg]:h-full" dangerouslySetInnerHTML={{ __html: net.qrSvg }} />
+            </div>
+            <div className="text-[11px] font-mono mt-1.5" style={{ color: 'var(--text-soft)' }}>{selectedUrl}</div>
           </div>
         )}
       </section>
 
-      {/* 4. System Settings, Gemini Key & Backup */}
+      {/* 5. Weekly SW Commute Cache (only shown when connected to PC server) */}
+      {runtimeMode === 'server' && (
+        <section className="kp-card p-5 space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="w-8 h-8 rounded-xl flex items-center justify-center" style={{ background: 'var(--indigo-soft)', color: 'var(--indigo)' }}>
+                <DownloadCloud className="w-4 h-4" />
+              </span>
+              <div>
+                <h2 className="font-extrabold text-[16px]">地铁通勤轻量音频包（按周缓存 Shadowing）</h2>
+                <div className="text-[11.5px]" style={{ color: 'var(--text-soft)' }}>仅需 10–15 MB，出门前缓存本周核心跟读 MP3</div>
+              </div>
+            </div>
+            <span className="text-[11.5px] tabular-nums font-semibold px-2.5 py-1 rounded-full" style={{ background: 'var(--bg-subtle)' }}>
+              已缓存 {cached.length} 轨 · {formatBytes(totalCachedBytes)}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <select value={packWeek} onChange={(e) => setPackWeek(Number(e.target.value))} className="kp-input px-3 py-2 text-[13px] font-semibold">
+              {Array.from({ length: 42 }, (_, i) => i + 1).map((w) => (
+                <option key={w} value={w}>第 W{w} 周核心音轨</option>
+              ))}
+            </select>
+            {packInfo && (
+              <span className="text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
+                {packInfo.label} · 共 <strong>{packInfo.count}</strong> 轨 ({formatBytes(packInfo.totalBytes)})
+              </span>
+            )}
+            <button
+              onClick={downloadWeekPack}
+              disabled={Boolean(dlProgress) || !packInfo?.count}
+              className="ml-auto px-4 py-2 rounded-xl text-[12.5px] font-bold kp-btn-primary cursor-pointer disabled:opacity-50"
+            >
+              {dlProgress ? `缓存中 ${dlProgress}…` : `缓存 W${packWeek} 音频`}
+            </button>
+            {cached.length > 0 && (
+              <button
+                onClick={() => clearAllCachedAudio().then(() => { setCached([]); toast('已清空音频缓存', 'info'); })}
+                className="px-3 py-2 rounded-xl text-[12px] text-red-500 border border-red-300 dark:border-red-900 cursor-pointer"
+              >
+                清空
+              </button>
+            )}
+          </div>
+          {cached.length > 0 && (
+            <div className="max-h-36 overflow-y-auto divide-y rounded-xl border px-3" style={{ borderColor: 'var(--border)' }}>
+              {cached.map((c) => (
+                <div key={c.trackId} className="py-1.5 flex items-center justify-between text-[12px] gap-2">
+                  <span className="truncate font-jp">{c.title}</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-soft)' }}>{formatBytes(c.size)}</span>
+                    <button onClick={() => removeCachedTrack(c.trackId, c.url).then(() => setCached(listCachedAudioMeta()))} className="p-1 text-red-500 cursor-pointer">
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* 6. Appearance, PC Textbook Path & Optional Gemini Key */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <section className="kp-card p-5 space-y-3 text-[12.5px]">
           <div className="font-extrabold text-[15px] flex items-center gap-2">
             <FolderSync className="w-4 h-4" style={{ color: 'var(--teal)' }} />
-            <span>教材路径与外观</span>
+            <span>外观与本地路径</span>
           </div>
-          <div className="space-y-1.5">
-            <label className="text-[11.5px] font-semibold" style={{ color: 'var(--text-soft)' }}>本地教材根目录</label>
-            <div className="flex gap-2">
-              <input value={rootPath} onChange={(e) => setRootPath(e.target.value)} className="kp-input flex-1 px-3 py-2 font-mono text-[12px]" />
-              <button
-                onClick={() => saveSettings({ textbookRoot: rootPath }).then(() => toast('教材目录已更新并重新扫描 ✓', 'success'))}
-                className="px-3.5 py-2 rounded-xl font-bold kp-btn-primary cursor-pointer shrink-0"
-              >
-                保存并扫描
-              </button>
+          {runtimeMode === 'server' && (
+            <div className="space-y-1.5">
+              <label className="text-[11.5px] font-semibold" style={{ color: 'var(--text-soft)' }}>电脑本地教材根目录</label>
+              <div className="flex gap-2">
+                <input value={rootPath} onChange={(e) => setRootPath(e.target.value)} className="kp-input flex-1 px-3 py-2 font-mono text-[12px]" />
+                <button
+                  onClick={() => saveSettings({ textbookRoot: rootPath }).then(() => toast('教材目录已更新并重新扫描 ✓', 'success'))}
+                  className="px-3.5 py-2 rounded-xl font-bold kp-btn-primary cursor-pointer shrink-0"
+                >
+                  保存并扫描
+                </button>
+              </div>
             </div>
-          </div>
-
-          <div className="flex items-center justify-between pt-2 border-t" style={{ borderColor: 'var(--border)' }}>
+          )}
+          <div className="flex items-center justify-between pt-1">
             <div>
               <div className="font-semibold">界面主题（晚间 21:00 推荐护眼暗色）</div>
               <div className="text-[11px]" style={{ color: 'var(--text-soft)' }}>和纸暖白日间 / 墨蓝深夜暗色</div>
@@ -430,7 +621,7 @@ export const SyncSettingsPage: React.FC = () => {
             <span>可选：内置 AI 对练 Gemini API Key</span>
           </div>
           <p className="text-[11.5px]" style={{ color: 'var(--text-soft)' }}>
-            仅保存在你本机 <code>data/koepath.db</code>。填入后可在「COBOL 实战 → AI 情景模拟库」直接开启内置语音对练；不填不影响任何核心功能。
+            仅保存在当前设备（不上传云端）。填入后在手机 4G/5G 独立模式下也能直接开启「COBOL 实战 → 内置 AI 对练」。
           </p>
           <div className="flex gap-2">
             <input
@@ -466,28 +657,22 @@ export const SyncSettingsPage: React.FC = () => {
         </section>
       </div>
 
-      {/* 5. Backup & Native Android Project Info */}
+      {/* 7. JSON Local Backup / Restore */}
       <section className="kp-card p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="font-extrabold text-[15px] flex items-center gap-2">
             <Database className="w-4 h-4" style={{ color: 'var(--indigo)' }} />
-            <span>学习进度备份 / 恢复 & 原生 Android 工程</span>
+            <span>学习进度手动备份 / 恢复（JSON）</span>
           </div>
           <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-            建议每月导出 1 份 JSON 备份到 Google Drive。原生 Android Studio / Capacitor 7 工程位于 <code>mobile-android/android</code>，并已附带 GitHub Actions 云端自动打包 <code>.apk</code> 工作流。
+            除上方全自动邮箱云同步外，也可随时离线导出完整 JSON 进度快照，支持跨设备导入合并。
           </div>
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          <a
-            href={resolveUrl('/api/backup/export')}
-            className="px-3.5 py-2 rounded-xl text-[12px] font-bold kp-btn-ghost flex items-center gap-1.5"
-          >
+          <button onClick={exportBackupJson} className="px-3.5 py-2 rounded-xl text-[12px] font-bold kp-btn-ghost flex items-center gap-1.5 cursor-pointer">
             <DownloadCloud className="w-3.5 h-3.5" /> 导出 JSON 备份
-          </a>
-          <button
-            onClick={() => backupInputRef.current?.click()}
-            className="px-3.5 py-2 rounded-xl text-[12px] font-bold kp-btn-ghost flex items-center gap-1.5 cursor-pointer"
-          >
+          </button>
+          <button onClick={() => backupInputRef.current?.click()} className="px-3.5 py-2 rounded-xl text-[12px] font-bold kp-btn-ghost flex items-center gap-1.5 cursor-pointer">
             <Upload className="w-3.5 h-3.5" /> 导入恢复
           </button>
           <input
@@ -503,6 +688,12 @@ export const SyncSettingsPage: React.FC = () => {
           />
         </div>
       </section>
+
+      <BookImportModal
+        book={importTarget}
+        onClose={() => setImportTarget(null)}
+        onUpdated={() => { loadLocalOverview().catch(() => {}); }}
+      />
     </div>
   );
 };
