@@ -3,6 +3,7 @@ package com.koepath.jp;
 import android.content.Context;
 import android.net.Uri;
 import android.os.Bundle;
+import android.util.Log;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
@@ -14,14 +15,19 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 
 public class MainActivity extends BridgeActivity {
 
+    private static final String TAG = "KoePathMedia";
     private static final String MEDIA_PREFIX = "/_koepath_media_/";
     private static final String MEDIA_ROOT_NAME = "koepath_media";
+    // Return exact ByteArrayInputStream for chunks <= 8 MB to avoid Chromium WebView
+    // InputStream wrapper bugs on 206 Partial Content responses.
+    private static final long MAX_BUFFERED_RANGE_BYTES = 8L * 1024L * 1024L;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -102,9 +108,14 @@ public class MainActivity extends BridgeActivity {
             headers.put("Accept-Ranges", "bytes");
             headers.put("Cache-Control", "no-store");
             headers.put("Access-Control-Allow-Origin", "*");
+            headers.put("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+            headers.put("Access-Control-Allow-Headers", "Range, Content-Type");
             headers.put("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length");
 
             String method = request.getMethod();
+            if ("OPTIONS".equalsIgnoreCase(method)) {
+                return buildEmptyResponse(204, "No Content", "text/plain", headers);
+            }
             if ("HEAD".equalsIgnoreCase(method)) {
                 headers.put("Content-Length", String.valueOf(fileLen));
                 return new WebResourceResponse(mime, null, 200, "OK", headers, new ByteArrayInputStream(new byte[0]));
@@ -124,12 +135,31 @@ public class MainActivity extends BridgeActivity {
                 headers.put("Content-Range", "bytes " + start + "-" + end + "/" + fileLen);
                 headers.put("Content-Length", String.valueOf(chunkLen));
 
+                if (chunkLen <= MAX_BUFFERED_RANGE_BYTES) {
+                    RandomAccessFile raf = null;
+                    try {
+                        byte[] buf = new byte[(int) chunkLen];
+                        raf = new RandomAccessFile(target, "r");
+                        raf.seek(start);
+                        raf.readFully(buf);
+                        return new WebResourceResponse(mime, null, 206, "Partial Content", headers, new ByteArrayInputStream(buf));
+                    } catch (IOException e) {
+                        Log.e(TAG, "Range read failed for " + target.getPath(), e);
+                        return buildEmptyResponse(500, "Internal Server Error", "text/plain", null);
+                    } finally {
+                        if (raf != null) {
+                            try { raf.close(); } catch (IOException ignored) {}
+                        }
+                    }
+                }
+
                 FileInputStream fis = null;
                 try {
                     fis = new FileInputStream(target);
                     fis.getChannel().position(start);
                     return new WebResourceResponse(mime, null, 206, "Partial Content", headers, new BoundedInputStream(fis, chunkLen));
                 } catch (IOException e) {
+                    Log.e(TAG, "Large range stream failed for " + target.getPath(), e);
                     closeQuietly(fis);
                     return buildEmptyResponse(500, "Internal Server Error", "text/plain", null);
                 }
@@ -141,6 +171,7 @@ public class MainActivity extends BridgeActivity {
                 fis = new FileInputStream(target);
                 return new WebResourceResponse(mime, null, 200, "OK", headers, fis);
             } catch (IOException e) {
+                Log.e(TAG, "Full read failed for " + target.getPath(), e);
                 closeQuietly(fis);
                 return buildEmptyResponse(500, "Internal Server Error", "text/plain", null);
             }

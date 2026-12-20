@@ -21,6 +21,10 @@ const BOOK_DEFINITIONS = [
     pages: 162,
     durationHint: '~1h 08m',
     pdfRel: '02.《シャドーイング もっと話せる日本語》口语\\シャドーイング もっと話せる日本語 初～中級編 (古本裕美, 迫田久美子).pdf',
+    pdfFallbacks: [
+      '02.《シャドーイング もっと話せる日本語》口语\\初级\\シャドーイング もっと話せる日本語 初～中級編 (古本裕美, 迫田久美子).pdf',
+      '02.《シャドーイング もっと話せる日本語》口语\\shadowing\\shadowing もっと話せる日本語 初～中級編 (古本裕美, 迫田久美子).pdf',
+    ],
     audioRel: '02.《シャドーイング もっと話せる日本語》口语\\初级',
     tip: '遵守 i-2 降维原则，用简单句型激活耳→嘴回路。第 1 天先读 p.14 中文 6 步指南；每周 10 轨（每天 2 轨）。',
     color: '#991B1B',
@@ -45,6 +49,10 @@ const BOOK_DEFINITIONS = [
     pages: 170,
     durationHint: '~1h 28m',
     pdfRel: '02.《シャドーイング もっと話せる日本語》口语\\シャドーイング もっと話せる日本語 中～上級編 (古本裕美 , 迫田久美子) .pdf',
+    pdfFallbacks: [
+      '02.《シャドーイング もっと話せる日本語》口语\\中高级\\シャドーイング もっと話せる日本語 中～上級編 (古本裕美 , 迫田久美子) .pdf',
+      '02.《シャドーイング もっと話せる日本語》口语\\shadowing\\shadowing もっと話せる日本語 中～上級編 (古本裕美 , 迫田久美子) .pdf',
+    ],
     audioRel: '02.《シャドーイング もっと話せる日本語》口语\\中高级',
     tip: '全库含金量最高！Sec I 17 篇功能短对话（插话/反问/表示听不懂）+ 12 单元正式/休闲双体对照 + U12 演讲质疑。',
     color: '#B91C1C',
@@ -531,7 +539,18 @@ class CatalogIndex {
     let totalBytes = 0;
 
     for (const def of BOOK_DEFINITIONS) {
-      const pdfAbs = def.pdfRel ? path.join(this.textbookRoot, def.pdfRel) : null;
+      const pdfCandidates = [def.pdfRel, ...(def.pdfFallbacks || [])].filter(Boolean);
+      let pdfAbs = null;
+      for (const rel of pdfCandidates) {
+        const candidate = path.join(this.textbookRoot, rel);
+        if (fs.existsSync(candidate)) {
+          pdfAbs = candidate;
+          break;
+        }
+      }
+      if (!pdfAbs && def.pdfRel) {
+        pdfAbs = path.join(this.textbookRoot, def.pdfRel);
+      }
       const pdfExists = Boolean(pdfAbs && fs.existsSync(pdfAbs));
       const pdfSize = pdfExists ? fs.statSync(pdfAbs).size : 0;
 

@@ -52,6 +52,10 @@ interface CapFilesystemPlugin {
   readdir: (opts: { path: string; directory?: string }) => Promise<{ files: CapFileInfo[] }>;
   stat: (opts: { path: string; directory?: string }) => Promise<CapFileInfo>;
   readFile: (opts: { path: string; directory?: string; encoding?: string }) => Promise<{ data: string | Blob }>;
+  readFileInChunks?: (
+    opts: { path: string; directory?: string; encoding?: string; chunkSize: number },
+    cb: (chunk: { data: string | Blob } | null, err?: unknown) => void
+  ) => Promise<string>;
   writeFile: (opts: { path: string; directory?: string; data: string; encoding?: string; recursive?: boolean }) => Promise<{ uri: string }>;
   appendFile: (opts: { path: string; directory?: string; data: string; encoding?: string }) => Promise<void>;
   deleteFile: (opts: { path: string; directory?: string }) => Promise<void>;
@@ -502,6 +506,77 @@ export async function getLocalPdfUrl(bookId: string, extra = false): Promise<str
   return url;
 }
 
+function base64ToUint8Array(b64: string): Uint8Array {
+  const clean = b64.replace(/\s+/g, '');
+  const bin = atob(clean);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+// Direct native PDF byte reader (bypasses WebView shouldInterceptRequest/fetch completely as a fallback)
+export async function readLocalPdfBytes(bookId: string, extra = false): Promise<Uint8Array | null> {
+  const fs = getNativeFs();
+  if (!fs) {
+    const key = extra ? `pdf_extra::${bookId}` : `pdf::${bookId}`;
+    const blob = await getLocalFileBlob(key);
+    return blob ? new Uint8Array(await blob.arrayBuffer()) : null;
+  }
+
+  const path = nativeBookPdfPath(bookId, extra);
+  const st = await nativeStat(fs, path, false);
+  if (!st || st.size <= 0) return null;
+
+  if (fs.readFileInChunks) {
+    const chunks: Uint8Array[] = [];
+    let totalLen = 0;
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      fs.readFileInChunks!(
+        { path, directory: NATIVE_DIR, chunkSize: BLOB_CHUNK_BYTES },
+        (chunk, err) => {
+          if (settled) return;
+          if (err) {
+            settled = true;
+            reject(err);
+            return;
+          }
+          if (!chunk || chunk.data === '' || (typeof chunk.data === 'string' && chunk.data.length === 0)) {
+            settled = true;
+            resolve();
+            return;
+          }
+          if (typeof chunk.data === 'string') {
+            const bytes = base64ToUint8Array(chunk.data);
+            if (bytes.byteLength > 0) {
+              chunks.push(bytes);
+              totalLen += bytes.byteLength;
+            }
+          }
+        }
+      ).catch((e) => {
+        if (!settled) {
+          settled = true;
+          reject(e);
+        }
+      });
+    });
+
+    const merged = new Uint8Array(totalLen);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    return merged;
+  }
+
+  const res = await fs.readFile({ path, directory: NATIVE_DIR });
+  if (typeof res.data === 'string') return base64ToUint8Array(res.data);
+  if (res.data instanceof Blob) return new Uint8Array(await res.data.arrayBuffer());
+  return null;
+}
+
 export async function getLocalAudioUrl(trackId: string): Promise<string | null> {
   const fs = getNativeFs();
   if (fs) {
@@ -835,6 +910,9 @@ export async function pullBookFromPcServer(
     };
 
     // 1. PDF download (skip when doing whole-book resume if PDF already verified on disk)
+    if (opts.includePdf && !detail.book.pdfExists) {
+      throw new Error(`电脑端暂未找到《${detail.book.title}》的 PDF 文件，请重启电脑端 KoePath 或点「刷新索引」后再试`);
+    }
     if (opts.includePdf && detail.book.pdfExists) {
       const pdfAlreadySaved = opts.includeAudio && existing.hasPdf && (await hasLocalPdfFile(bookId, false));
       if (pdfAlreadySaved) {

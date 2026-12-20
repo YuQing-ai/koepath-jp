@@ -19,6 +19,7 @@ import {
   Loader2,
   AlertTriangle,
 } from 'lucide-react';
+import { readLocalPdfBytes } from '../lib/localMediaStore';
 import type { BookItem, PdfBookmark } from '../types';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
@@ -96,9 +97,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  // Load PDF document via HTTP Range requests (fast for 150MB PDFs!)
+  // Load PDF document via HTTP Range requests (fast for 150MB PDFs!) with safe Android fallbacks
   useEffect(() => {
     let cancelled = false;
+    const activeTaskRef: { current: pdfjsLib.PDFDocumentLoadingTask | null } = { current: null };
     setLoadingDoc(true);
     setLoadPct(null);
     setError(null);
@@ -109,49 +111,99 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     }
 
     const isBlob = pdfUrl.startsWith('blob:') || pdfUrl.startsWith('data:');
-    const loadingTask = pdfjsLib.getDocument(
-      isBlob
-        ? { url: pdfUrl, cMapPacked: true }
-        : {
-            url: pdfUrl,
-            rangeChunkSize: 65536 * 4,
-            disableAutoFetch: true,
-            disableStream: true,
-            disableRange: false,
-            cMapPacked: true,
-          }
-    );
+    const isNativeMedia = pdfUrl.startsWith('/_koepath_media_/');
+    const resolvedUrl =
+      isBlob || /^https?:\/\//i.test(pdfUrl) ? pdfUrl : new URL(pdfUrl, window.location.href).href;
 
-    loadingTask.onProgress = (p: { loaded: number; total?: number }) => {
-      if (cancelled) return;
-      if (p.total && p.total > 0) {
-        setLoadPct(Math.min(99, Math.round((p.loaded / p.total) * 100)));
-      }
+    const attachProgress = (task: pdfjsLib.PDFDocumentLoadingTask) => {
+      task.onProgress = (p: { loaded: number; total?: number }) => {
+        if (cancelled) return;
+        if (p.total && p.total > 0) {
+          setLoadPct(Math.min(99, Math.round((p.loaded / p.total) * 100)));
+        }
+      };
     };
 
-    loadingTask.promise
-      .then((doc) => {
+    const loadWithDocTask = async (params: Parameters<typeof pdfjsLib.getDocument>[0]) => {
+      const task = pdfjsLib.getDocument(params);
+      activeTaskRef.current = task;
+      attachProgress(task);
+      return await task.promise;
+    };
+
+    (async () => {
+      let lastErr: unknown = null;
+      let doc: pdfjsLib.PDFDocumentProxy | null = null;
+
+      try {
+        if (isBlob) {
+          doc = await loadWithDocTask({ url: resolvedUrl, cMapPacked: true });
+        } else {
+          // Stage 1: HTTP 206 Range chunk loading (fast for large textbooks)
+          try {
+            doc = await loadWithDocTask({
+              url: resolvedUrl,
+              rangeChunkSize: 65536 * 4,
+              disableAutoFetch: true,
+              disableStream: true,
+              disableRange: false,
+              cMapPacked: true,
+            });
+          } catch (err1) {
+            if (cancelled) return;
+            lastErr = err1;
+            activeTaskRef.current?.destroy().catch(() => {});
+            // Stage 2: Single GET fallback (handles WebViews that choke on aborted 200 -> 206 transitions)
+            if (isNativeMedia) {
+              try {
+                doc = await loadWithDocTask({
+                  url: resolvedUrl,
+                  disableAutoFetch: true,
+                  disableStream: true,
+                  disableRange: true,
+                  cMapPacked: true,
+                });
+              } catch (err2) {
+                if (cancelled) return;
+                lastErr = err2;
+                activeTaskRef.current?.destroy().catch(() => {});
+                // Stage 3: Read raw bytes straight from Android Directory.Data via Filesystem plugin
+                const bytes = await readLocalPdfBytes(book.id, extraPdfMode);
+                if (!bytes || bytes.byteLength === 0) {
+                  throw lastErr;
+                }
+                if (cancelled) return;
+                doc = await loadWithDocTask({ data: bytes, cMapPacked: true });
+              }
+            } else {
+              throw err1;
+            }
+          }
+        }
+
         if (cancelled) {
-          doc.destroy().catch(() => {});
+          doc?.destroy().catch(() => {});
           return;
         }
+        if (!doc) throw lastErr || new Error('未能加载 PDF 文档');
         docRef.current = doc;
         setNumPages(doc.numPages);
         setLoadingDoc(false);
         if (page > doc.numPages) onPageChange(doc.numPages);
-      })
-      .catch((err) => {
+      } catch (err) {
         if (cancelled) return;
         setLoadingDoc(false);
-        setError(err?.message || 'PDF 加载失败，请检查教材路径或点击右上角浏览器打开。');
-      });
+        const msg = (err as Error)?.message || 'PDF 加载失败，请检查教材路径或点击右上角浏览器打开。';
+        setError(msg);
+      }
+    })();
 
     return () => {
       cancelled = true;
-      loadingTask.destroy().catch(() => {});
+      activeTaskRef.current?.destroy().catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pdfUrl]);
+  }, [pdfUrl, book.id, extraPdfMode]);
 
   // Render active page (or 2-page spread)
   const renderSinglePage = useCallback(
