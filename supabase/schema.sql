@@ -12,6 +12,10 @@ create table if not exists public.koepath_user_state (
   updated_at timestamptz not null default now()
 );
 
+-- 授予已登录用户（authenticated）对主表的表级读写权限（新版 Supabase 默认不再自动授予）
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on table public.koepath_user_state to authenticated;
+
 -- 启用行级安全策略（RLS）
 alter table public.koepath_user_state enable row level security;
 

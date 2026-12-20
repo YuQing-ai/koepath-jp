@@ -40,11 +40,25 @@ const Shell: React.FC = () => {
               <button
                 onClick={() => syncNow(false)}
                 className="px-2 py-1 rounded-lg text-[10.5px] font-bold flex items-center gap-1 cursor-pointer"
-                style={{ background: 'var(--teal-soft)', color: 'var(--teal)' }}
+                style={
+                  syncStatus === 'error'
+                    ? { background: 'var(--amber-soft)', color: 'var(--amber)' }
+                    : syncStatus === 'offline'
+                      ? { background: 'var(--bg-subtle)', color: 'var(--text-muted)' }
+                      : { background: 'var(--teal-soft)', color: 'var(--teal)' }
+                }
                 title={`${cloudUser.email} · 点击立即同步`}
               >
                 {syncStatus === 'syncing' ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Cloud className="w-3 h-3" />}
-                <span>{syncStatus === 'syncing' ? '同步中' : '已同步'}</span>
+                <span>
+                  {syncStatus === 'syncing'
+                    ? '同步中'
+                    : syncStatus === 'error'
+                      ? '待重试'
+                      : syncStatus === 'offline'
+                        ? '离线中'
+                        : '已同步'}
+                </span>
               </button>
             ) : runtimeMode === 'standalone' ? (
               <button

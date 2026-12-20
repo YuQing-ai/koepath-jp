@@ -406,15 +406,17 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             </button>
           )}
 
-          <a
-            href={pdfUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="p-1.5 rounded-lg kp-btn-ghost"
-            title="用浏览器原PDF视图打开 / 下载"
-          >
-            <ExternalLink className="w-3.5 h-3.5" />
-          </a>
+          {!pdfUrl.startsWith('/_koepath_media_/') && (
+            <a
+              href={pdfUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="p-1.5 rounded-lg kp-btn-ghost"
+              title="用浏览器原PDF视图打开 / 下载"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
         </div>
       </div>
 
@@ -472,9 +474,11 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             <AlertTriangle className="w-8 h-8 mx-auto text-amber-500" />
             <div className="font-bold text-[14px]">PDF 渲染遇到问题</div>
             <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>{error}</p>
-            <a href={pdfUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-[12px] font-semibold kp-btn-primary">
-              <ExternalLink className="w-3.5 h-3.5" /> 直接打开原文件
-            </a>
+            {!pdfUrl.startsWith('/_koepath_media_/') && (
+              <a href={pdfUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-[12px] font-semibold kp-btn-primary">
+                <ExternalLink className="w-3.5 h-3.5" /> 直接打开原文件
+              </a>
+            )}
           </div>
         )}
 

@@ -30,7 +30,7 @@ import {
   type ConnectionPref,
 } from '../lib/api';
 import { loadLocalState } from '../lib/localDb';
-import { listLocalBooksMeta, type LocalBookMeta } from '../lib/localMediaStore';
+import { isNativePermanentStorage, listLocalBooksMeta, type LocalBookMeta } from '../lib/localMediaStore';
 import { hasNativeNotifications } from '../lib/nativeNotifications';
 import { buildClientIcs } from '../lib/planEngine';
 import {
@@ -293,7 +293,17 @@ export const SyncSettingsPage: React.FC = () => {
               <HardDrive className="w-4 h-4" />
             </span>
             <div>
-              <h2 className="font-extrabold text-[16px]">手机独立离线教材库（电脑关机也能看 PDF + 播 MP3）</h2>
+              <h2 className="font-extrabold text-[16px] flex flex-wrap items-center gap-2">
+                <span>手机独立离线教材库（电脑关机也能看 PDF + 播 MP3）</span>
+                {isNativePermanentStorage() && (
+                  <span
+                    className="text-[10.5px] font-bold px-2 py-0.5 rounded-full"
+                    style={{ background: 'var(--teal-soft)', color: 'var(--teal)' }}
+                  >
+                    Android 原生永久存储
+                  </span>
+                )}
+              </h2>
               <div className="text-[11.5px]" style={{ color: 'var(--text-soft)' }}>
                 本机已保存 <strong>{localBookList.length}</strong> 册教材 · <strong>{totalLocalBookTracks}</strong> 轨音频 · 占用 {formatBytes(totalLocalBookBytes)}
               </div>

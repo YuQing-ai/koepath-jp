@@ -20,6 +20,7 @@ import {
   getStorageEstimate,
   importBookAudioFiles,
   importBookPdf,
+  isNativePermanentStorage,
   pullBookFromPcServer,
   type LocalBookMeta,
 } from '../lib/localMediaStore';
@@ -35,8 +36,9 @@ interface BookImportModalProps {
 export const BookImportModal: React.FC<BookImportModalProps> = ({ book, onClose, onUpdated }) => {
   const { runtimeMode, toast } = useApp();
   const [meta, setMeta] = useState<LocalBookMeta | null>(null);
-  const [quota, setQuota] = useState<{ usedBytes: number; quotaBytes: number }>({ usedBytes: 0, quotaBytes: 0 });
+  const [quota, setQuota] = useState<{ usedBytes: number; quotaBytes: number; isNative?: boolean }>({ usedBytes: 0, quotaBytes: 0 });
   const [busyText, setBusyText] = useState<string | null>(null);
+  const nativeStorage = isNativePermanentStorage();
 
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const mp3InputRef = useRef<HTMLInputElement | null>(null);
@@ -101,6 +103,8 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({ book, onClose,
       onUpdated();
       toast(`《${book.title}》已永久保存到本机！电脑关机也能随时学 ✓`, 'success');
     } catch (e) {
+      await refresh().catch(() => {});
+      onUpdated();
       toast((e as Error).message, 'warn');
     } finally {
       setBusyText(null);
@@ -140,12 +144,23 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({ book, onClose,
               <HardDrive className="w-4 h-4" style={{ color: 'var(--indigo)' }} />
               <span>当前本机离线状态</span>
             </span>
-            {quota.quotaBytes > 0 && (
-              <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-soft)' }}>
-                已用 {formatBytes(quota.usedBytes)} / {formatBytes(quota.quotaBytes)}
+            {nativeStorage || quota.isNative ? (
+              <span className="text-[11px] tabular-nums font-semibold" style={{ color: 'var(--teal)' }}>
+                原生永久目录 · 已用 {formatBytes(quota.usedBytes)}
               </span>
+            ) : (
+              quota.quotaBytes > 0 && (
+                <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-soft)' }}>
+                  已用 {formatBytes(quota.usedBytes)} / {formatBytes(quota.quotaBytes)}
+                </span>
+              )
             )}
           </div>
+          {(nativeStorage || quota.isNative) && (
+            <div className="text-[11px]" style={{ color: 'var(--text-soft)' }}>
+              已启用 Android 私有永久存储（<code>files/koepath_media</code>），不会被系统缓存清理误删
+            </div>
+          )}
           <div className="flex flex-wrap gap-3 text-[12px]">
             <span className="inline-flex items-center gap-1" style={{ color: meta?.hasPdf ? 'var(--teal)' : 'var(--text-soft)' }}>
               <CheckCircle2 className="w-3.5 h-3.5" />
@@ -161,9 +176,14 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({ book, onClose,
         </div>
 
         {busyText && (
-          <div className="p-3 rounded-xl text-[12.5px] font-semibold flex items-center gap-2" style={{ background: 'var(--teal-soft)', color: 'var(--teal)' }}>
-            <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-            <span className="truncate">{busyText}</span>
+          <div className="p-3 rounded-xl text-[12.5px] space-y-1" style={{ background: 'var(--teal-soft)', color: 'var(--teal)' }}>
+            <div className="font-semibold flex items-center gap-2">
+              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+              <span className="truncate">{busyText}</span>
+            </div>
+            <div className="text-[11px] font-normal opacity-90">
+              拉取期间请保持前台；支持断点续传，中途中断再点一次会自动跳过已保存文件
+            </div>
           </div>
         )}
 
@@ -183,7 +203,11 @@ export const BookImportModal: React.FC<BookImportModalProps> = ({ book, onClose,
                 onClick={() => handlePullFromPc(true, !isPlanPdf)}
                 className="px-3.5 py-2 rounded-xl text-[12px] font-bold kp-btn-primary cursor-pointer disabled:opacity-50"
               >
-                {isPlanPdf ? '拉取 PDF 到本机' : '拉取整册 (PDF + 全部MP3)'}
+                {isPlanPdf
+                  ? '拉取 PDF 到本机'
+                  : (meta?.tracks.length || 0) > 0 && book.trackCount > 0 && (meta?.tracks.length || 0) < book.trackCount
+                    ? `继续断点续传 (已存 ${meta!.tracks.length}/${book.trackCount} 轨)`
+                    : '拉取整册 (PDF + 全部MP3)'}
               </button>
               {!isPlanPdf && (
                 <>

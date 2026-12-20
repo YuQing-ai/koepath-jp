@@ -34,6 +34,8 @@ create table if not exists public.koepath_user_state (
   payload jsonb not null default '{}'::jsonb,
   updated_at timestamptz not null default now()
 );
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on table public.koepath_user_state to authenticated;
 alter table public.koepath_user_state enable row level security;
 drop policy if exists "Users can read own state" on public.koepath_user_state;
 create policy "Users can read own state" on public.koepath_user_state for select using (auth.uid() = user_id);
