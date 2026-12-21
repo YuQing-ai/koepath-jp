@@ -48,11 +48,54 @@ jobs:
           npm ci --no-audit --no-fund || (rm -f package-lock.json && npm install --registry=https://registry.npmjs.org --no-audit --no-fund)
           npx cap sync android
 
+      - name: Prepare fixed signing keystore (if configured)
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            KS_PATH="$RUNNER_TEMP/koepath-release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KS_PATH"
+            if [ ! -s "$KS_PATH" ]; then
+              echo "::error::Decoded keystore is empty. Please re-check ANDROID_KEYSTORE_BASE64 secret."
+              exit 1
+            fi
+            keytool -list -keystore "$KS_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" > /dev/null
+            echo "KOEPATH_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            FP=$(keytool -list -v -keystore "$KS_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" | grep -i "SHA256:" | head -n 1 | xargs)
+            echo "Fixed signing enabled ($FP)"
+            echo "### Signing: Fixed Certificate" >> "$GITHUB_STEP_SUMMARY"
+            echo "- In-place upgrades supported (no uninstall needed after initial fixed-signed install)." >> "$GITHUB_STEP_SUMMARY"
+            echo "- Keystore fingerprint: \`$FP\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::ANDROID_KEYSTORE_* secrets not fully configured; falling back to temporary debug signing (reinstall required on future updates)."
+            echo "### Signing: Temporary Debug Key" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Add the 4 \`ANDROID_KEYSTORE_*\` secrets in repository Settings to enable seamless in-place upgrades." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Assemble Debug APK
         working-directory: mobile-android/android
+        env:
+          KOEPATH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KOEPATH_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KOEPATH_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
+
+      - name: Verify APK signature fingerprint
+        shell: bash
+        run: |
+          APK="mobile-android/android/app/build/outputs/apk/debug/app-debug.apk"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK" | grep -E "SHA-256|DN:" | tee -a "$GITHUB_STEP_SUMMARY" || true
+          else
+            keytool -printcert -jarfile "$APK" | grep -E "SHA256:|Owner:" | head -n 4 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          fi
 
       - name: Upload KoePath APK artifact
         uses: actions/upload-artifact@v4
